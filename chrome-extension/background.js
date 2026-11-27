@@ -6,7 +6,8 @@
 //   * PARK   tabs idle longer than `parkAfterHours` (bookmark it under
 //            "Guardian Parked / <date>", then close it)
 // Never: the active tab in each window, pinned tabs, tabs playing sound, tabs on the
-// never-touch list (claude.ai and chatgpt.com by default: a conversation may be mid-run).
+// never-touch list (claude.ai and chatgpt.com by default: a conversation may be mid-run), or
+// a tab where something was typed into a form and not sent (content.js reports those).
 //
 // Idle = time since the tab was last in front: the later of Chrome's tab.lastAccessed (when
 // it was last switched TO, Chrome 121+) and the last sweep that saw it active.
@@ -36,6 +37,8 @@ async function getSettings() {
   const stored = await chrome.storage.sync.get(DEFAULTS);
   const s = { ...DEFAULTS, ...stored };
   if (!s.advanced) Object.assign(s, LEVELS[s.level] || LEVELS.normal);
+  // An emptied list (or one of blank lines) means the standard list, not "touch everything".
+  if (!Array.isArray(s.neverTouch) || !s.neverTouch.some(e => siteOf(e))) s.neverTouch = DEFAULTS.neverTouch;
   return s;
 }
 
@@ -56,7 +59,7 @@ function dayKey(d = new Date()) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-function untouchable(tab, settings) {
+function untouchable(tab, settings, dirty = {}) {
   if (!tab.url || !/^https?:/.test(tab.url)) return "internal";
   if (tab.active) return "active";
   if (tab.incognito) return "private";   // a private tab's address must never end up in bookmarks
@@ -64,12 +67,33 @@ function untouchable(tab, settings) {
   if (tab.audible) return "audible";
   const h = hostOf(tab.url);
   if (settings.neverTouch.some(e => { const d = siteOf(e); return d && (h === d || h.endsWith("." + d)); })) return "never-touch";
+  if (dirty[tab.id]) return "unsaved-form";   // sleeping or parking it would throw the typed text away
   return null;
 }
 
+// Tabs with text typed into a form and not sent, as reported by content.js: { [tabId]: true }.
+// Session storage, like seenActive: it survives worker restarts and is dropped, with the tab
+// ids, when Chrome quits. Writes are queued so two tabs reporting at once cannot lose one.
+let dirtyWriting = Promise.resolve();
+function setDirty(tabId, dirty) {
+  const run = dirtyWriting.then(async () => {
+    const { dirtyTabs = {} } = await chrome.storage.session.get("dirtyTabs");
+    if (dirty) dirtyTabs[tabId] = true; else delete dirtyTabs[tabId];
+    await chrome.storage.session.set({ dirtyTabs });
+  });
+  dirtyWriting = run.catch(() => {});
+  return run;
+}
+async function dirtyTabs() {
+  const { dirtyTabs = {} } = await chrome.storage.session.get("dirtyTabs");
+  return dirtyTabs;
+}
+
+// bookmarks.search() returns bookmarks as well as folders: a plain bookmark the user titled
+// "Guardian Parked" is not the folder. Only a node with no url is.
 async function parkFolder(settings) {
   const today = dayKey();
-  const [root] = await chrome.bookmarks.search({ title: settings.parkFolderName });
+  const root = (await chrome.bookmarks.search({ title: settings.parkFolderName })).find(b => !b.url);
   const rootId = root ? root.id : (await chrome.bookmarks.create({ title: settings.parkFolderName })).id;
   const kids = await chrome.bookmarks.getChildren(rootId);
   const day = kids.find(k => k.title === today && !k.url);
@@ -97,9 +121,10 @@ const VERSION = (() => { try { return chrome.runtime.getManifest().version; } ca
 async function census(settings, now) {
   const tabs = await chrome.tabs.query({});
   const { seenActive = {} } = await chrome.storage.session.get("seenActive");
+  const dirty = await dirtyTabs();
   const c = { tabs: tabs.length };
   for (const tab of tabs) {
-    let why = tab.discarded ? "asleep" : untouchable(tab, settings);
+    let why = tab.discarded ? "asleep" : untouchable(tab, settings, dirty);
     if (!why && tab.groupId !== undefined && tab.groupId !== -1) why = "grouped";
     if (!why && tab.status === "loading") why = "loading";
     if (!why) {
@@ -205,10 +230,11 @@ async function sweepOnce(overrides) {
     else if (seenActive[tab.id]) seen[tab.id] = seenActive[tab.id];
   }
   await chrome.storage.session.set({ seenActive: seen });
+  const dirty = await dirtyTabs();
   let folderId = null;
   for (const tab of tabs) {
     stats.looked++;
-    let why = untouchable(tab, settings);
+    let why = untouchable(tab, settings, dirty);
     // Stepping aside is done in a hurry, so it is more careful: a tab in a group was put there
     // by you or by an agent that may be working in it, and a tab still loading is in use.
     if (!why && aside && tab.groupId !== undefined && tab.groupId !== -1) why = "grouped";
@@ -258,10 +284,16 @@ chrome.alarms.onAlarm.addListener(a => {
 });
 chrome.tabs.onCreated.addListener(updateBadge);
 chrome.tabs.onRemoved.addListener(updateBadge);
-chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
-  if (msg && msg.type === "sweep") { runSweep(msg.overrides || {}).then(reply); return true; }
-  if (msg && msg.type === "badge") { updateBadge().then(() => reply(true)); return true; }
-  if (msg && msg.type === "pulse") { pulse(msg.overrides || {}).then(reply); return true; }
+// A closed tab, or one navigating to a new page, has no unsaved text any more.
+chrome.tabs.onRemoved.addListener(tabId => { setDirty(tabId, false); });
+chrome.tabs.onUpdated.addListener((tabId, info) => { if (info && info.status === "loading") setDirty(tabId, false); });
+// Every message gets an answer, {error} included: a popup waiting on one must never hang.
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  const answer = p => { p.then(reply, e => reply({ error: (e && e.message) || String(e) })); return true; };
+  if (msg && msg.type === "sweep") return answer(runSweep(msg.overrides || {}));
+  if (msg && msg.type === "badge") return answer(updateBadge().then(() => true));
+  if (msg && msg.type === "pulse") return answer(pulse(msg.overrides || {}));
+  if (msg && msg.type === "dirty" && sender && sender.tab) return answer(setDirty(sender.tab.id, !!msg.dirty).then(() => true));
 });
 
 self.runSweep = runSweep;

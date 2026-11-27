@@ -23,8 +23,18 @@ const candidates = [process.env.CHROME_PATH,
 const chromePath = candidates.find(p => fs.existsSync(p));
 if (!chromePath) { console.error("no Chrome found; set CHROME_PATH"); process.exit(2); }
 
+// /form is a page with a textarea that "gets typed into" by itself: its script dispatches an
+// `input` event every 300 ms for a few seconds, so the content script (injected at document_idle,
+// after the page's own scripts ran) sees one. Typing through DevTools would need a page session,
+// and attaching to pages crashes tabs.discard.
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "content-type": "text/html" });
+  if (req.url === "/form") {
+    res.end(`<title>/form</title><h1>/form</h1><form><textarea id="t"></textarea></form><script>
+      let n = 0; const iv = setInterval(() => { document.getElementById("t").dispatchEvent(new Event("input", { bubbles: true })); if (++n > 20) clearInterval(iv); }, 300);
+    </script>`);
+    return;
+  }
   res.end(`<title>${req.url}</title><h1>${req.url}</h1>`);
 });
 await new Promise(r => server.listen(0, "127.0.0.1", r));
@@ -110,18 +120,24 @@ const day = s1.tree[0]?.children?.find(c => !c.url);
 check(day && day.children.length === 3 && day.children.every(b => b.url.startsWith(A)),
       "parked bookmarks should sit in a dated folder with their URLs");
 
-// Sweep 2: only sleep (discard), no park.
+// Sweep 2: only sleep (discard), no park. The /form tab has unsaved text (content.js reported
+// it): it must be skipped as "unsaved-form" and stay awake.
 const s2 = await evalInWorker(async ({ A, now, overrides }) => {
   const t = await chrome.tabs.create({ url: `${A}/sleepy`, active: false });
-  await new Promise(r => setTimeout(r, 2500));
+  const f = await chrome.tabs.create({ url: `${A}/form`, active: false });
+  await new Promise(r => setTimeout(r, 3500));
+  const { dirtyTabs } = await chrome.storage.session.get("dirtyTabs");
   const stats = await self.runSweep({ now, parkAfterHours: 10000, sleepAfterMin: 1, ...overrides });
-  const tab = await chrome.tabs.get(t.id);
+  const tab = await chrome.tabs.get(t.id), form = await chrome.tabs.get(f.id);
   const { daily } = await chrome.storage.local.get("daily");
-  return { stats, sleepyDiscarded: tab.discarded, sleepyUrl: tab.url, daily };
+  return { stats, sleepyDiscarded: tab.discarded, sleepyUrl: tab.url, formDiscarded: form.discarded, formUrl: form.url, dirtyTabs, daily };
 }, { A, now: future, overrides });
 check(s2.stats.slept >= 1, `expected >=1 slept, got ${s2.stats.slept}`);
 check(s2.sleepyDiscarded === true, "the idle tab should be discarded (asleep) but still present");
 check(s2.sleepyUrl.endsWith("/sleepy"), "a discarded tab keeps its URL");
+check(s2.dirtyTabs && Object.keys(s2.dirtyTabs).length === 1, `content.js should have reported the /form tab dirty, got ${JSON.stringify(s2.dirtyTabs)}`);
+check(s2.stats.skipped["unsaved-form"] === 1, `the /form tab should be skipped as unsaved-form, got ${JSON.stringify(s2.stats.skipped)}`);
+check(s2.formDiscarded === false && s2.formUrl.endsWith("/form"), "the tab with unsaved text must stay awake");
 const d0 = new Date(), p2 = n => String(n).padStart(2, "0");   // local day, as background.js dayKey()
 const today = `${d0.getFullYear()}-${p2(d0.getMonth() + 1)}-${p2(d0.getDate())}`;
 check(s2.daily && s2.daily[today] && s2.daily[today].parked === 3, "daily counters should record the parks");
@@ -134,5 +150,5 @@ console.log(JSON.stringify({ chrome: chromePath, sweep1: s1.stats, sweep2: s2.st
 ws.close();
 cleanup();
 if (fails.length) { console.error("FAIL\n - " + fails.join("\n - ")); process.exit(1); }
-console.log("OK: parks idle tabs into a dated bookmark folder, sleeps idle tabs, leaves active and never-touch tabs alone");
+console.log("OK: parks idle tabs into a dated bookmark folder, sleeps idle tabs, leaves active, never-touch and unsaved-form tabs alone");
 process.exit(0);

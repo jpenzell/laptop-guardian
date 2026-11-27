@@ -23,15 +23,32 @@ async function refresh() {
   document.getElementById("enabled").checked = enabled;
 }
 
+// Whatever the sweep does (throws, answers {error}, or never answers), the button comes back and
+// one short line says what went wrong: it must not stay on "Tidying…" for good.
 document.getElementById("sweep").addEventListener("click", async () => {
-  const b = document.getElementById("sweep");
-  b.textContent = "Tidying…";
-  const s = await chrome.runtime.sendMessage({ type: "sweep" });
-  b.textContent = `Done: ${s.slept} to sleep, ${s.parked} parked`;
-  refresh();
+  const b = document.getElementById("sweep"), err = document.getElementById("error");
+  b.textContent = "Tidying…"; b.disabled = true; err.textContent = "";
+  let timer = null;
+  try {
+    const s = await Promise.race([
+      chrome.runtime.sendMessage({ type: "sweep" }),
+      new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("no answer after 20 seconds")), 20000); }),
+    ]);
+    if (!s) throw new Error("no answer from the extension");
+    if (s.error) throw new Error(s.error);
+    b.textContent = `Done: ${s.slept} to sleep, ${s.parked} parked`;
+  } catch (e) {
+    b.textContent = "Tidy up now";
+    err.textContent = `Could not tidy up: ${(e && e.message) || e}`;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    b.disabled = false;
+    refresh();
+  }
 });
 document.getElementById("parked-open").addEventListener("click", async () => {
-  const [root] = await chrome.bookmarks.search({ title: "Guardian Parked" });
+  // search() returns bookmarks too; the folder is the one without a url
+  const root = (await chrome.bookmarks.search({ title: "Guardian Parked" })).find(b => !b.url);
   chrome.tabs.create({ url: root ? `chrome://bookmarks/?id=${root.id}` : "chrome://bookmarks" });
 });
 document.getElementById("enabled").addEventListener("change", e => chrome.storage.sync.set({ enabled: e.target.checked }));

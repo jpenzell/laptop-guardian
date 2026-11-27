@@ -8,11 +8,32 @@
 // An optional argument tests another copy of the extension (used for before/after and
 // mutation runs):   jsc chrome-extension/test_logic_jsc.js -- /path/to/other/copy
 //
+// The same file runs under Node 22 (Linux containers, CI), with the same arguments:
+//
+//   node chrome-extension/test_logic_jsc.js [-- /path/to/other/copy]
+//
 // How it works: a fake `chrome` API (tabs, bookmarks, storage, alarms, runtime, action) and a
 // fake clock are handed to background.js / popup.js / options.js, which are evaluated
 // unmodified. Every fake API call yields like the real asynchronous ones do, and each "service
 // worker start" is a fresh evaluation of background.js, so nothing can hide in memory.
 // What this cannot show: that real Chrome behaves like the fake (see README / test_extension.mjs).
+
+// ---- engine: jsc (macOS) or Node -------------------------------------------------------------
+// jsc gives readFile, print, drainMicrotasks and `arguments`; Node has none of them.
+const NODE = typeof process !== "undefined" && !!(process.versions && process.versions.node);
+if (NODE) {
+  const fs = require("fs");
+  globalThis.readFile = p => fs.readFileSync(p, "utf8");
+  globalThis.print = (...a) => console.log(...a);
+  // A promise the code under test drops on the floor fails its case (below), not the whole run.
+  process.on("unhandledRejection", () => {});
+}
+const ARGS = NODE ? process.argv.slice(2).filter(a => a !== "--")
+  : (typeof arguments !== "undefined" ? Array.from(arguments) : []);
+// Let every pending promise settle. jsc can do that synchronously; Node yields to its event loop
+// once (microtasks always run to completion before the next macrotask).
+const settle = typeof drainMicrotasks === "function" ? () => { drainMicrotasks(); }
+  : () => new Promise(r => setImmediate(r));
 
 const RealDate = Date;
 const MIN = 60000, HOUR = 60 * MIN, DAY = 24 * HOUR;
@@ -41,8 +62,8 @@ if (typeof globalThis.URL === "undefined") {
 
 // ---- where is the extension? ---------------------------------------------------------------
 const DIR = (() => {
-  const fromStack = (/@(.*)\/[^\/]*:\d+:\d+/.exec(new Error().stack.split("\n")[0]) || [])[1];
-  const arg = typeof arguments !== "undefined" && arguments[0];
+  const fromStack = NODE ? __dirname : (/@(.*)\/[^\/]*:\d+:\d+/.exec(new Error().stack.split("\n")[0]) || [])[1];
+  const arg = ARGS[0];
   for (const d of [arg, fromStack, ".", "chrome-extension"].filter(Boolean)) {
     try { readFile(d + "/background.js"); return d; } catch (e) {}
   }
@@ -87,12 +108,12 @@ function makeChrome({ tabs = [], sync = {}, local = {}, session = {}, bookmarks 
     async set(obj) { await tick(); for (const k of Object.keys(obj)) data[k] = clone(obj[k]); ops.push({ op: `storage.${name}.set`, keys: Object.keys(obj) }); },
     async remove(keys) { await tick(); for (const k of [].concat(keys)) delete data[k]; },
   });
-  const onCreated = ev(), onRemoved = ev(), onAlarm = ev(), onInstalled = ev(), onStartup = ev(), onMessage = ev();
+  const onCreated = ev(), onRemoved = ev(), onUpdated = ev(), onAlarm = ev(), onInstalled = ev(), onStartup = ev(), onMessage = ev();
   const chrome = {
     ops, state,
     restartWorker() { for (const e of events) e.listeners.length = 0; },   // a new worker registers its listeners again
     tabs: {
-      onCreated, onRemoved,
+      onCreated, onRemoved, onUpdated,
       async query() { await tick(); return state.tabs.map(clone); },
       async get(id) { await tick(); const t = state.tabs.find(x => x.id === id); if (!t) throw new Error("No tab with id: " + id); return clone(t); },
       async discard(id) {
@@ -159,10 +180,29 @@ function makeChrome({ tabs = [], sync = {}, local = {}, session = {}, bookmarks 
 // Evaluate one of the extension's scripts, unmodified, against a fake chrome. `self` collects
 // what background.js exports. Each call is a fresh scope = a fresh service worker / page.
 function boot(chrome, file = "background.js", extra = {}) {
-  extra = { fetch: (...a) => chrome.state.fetch(...a), ...extra };
+  extra = { fetch: (...a) => chrome.state && chrome.state.fetch(...a), ...extra };
   const self = {}, names = Object.keys(extra);
   new Function("chrome", "self", ...names, readFile(DIR + "/" + file))(chrome, self, ...names.map(n => extra[n]));
   return self;
+}
+
+// Timers for the popup and options pages (jsc has none). Nothing fires unless the test says so:
+// `timers(true)` fires every timer at once, which is how "20 seconds passed" is played.
+function timers(fireAtOnce = false) {
+  const t = { set: [], cleared: [], setTimeout(f, ms) { t.set.push({ f, ms }); if (fireAtOnce) f(); return t.set.length; }, clearTimeout(id) { t.cleared.push(id); } };
+  return t;
+}
+const noTimers = () => { const t = timers(); return { setTimeout: t.setTimeout, clearTimeout: t.clearTimeout }; };
+
+// A page for content.js: what it listens to on document/window, and what it sent.
+function makePage() {
+  const handlers = {};
+  const on = (t, f) => { handlers[t] = f; };
+  const sent = [];
+  const chrome = { runtime: { sendMessage(m) { sent.push(clone(m)); return Promise.resolve(); } } };
+  const el = (tagName, extra = {}) => ({ tagName, ...extra });
+  return { sent, chrome, el, document: { addEventListener: on }, window: { addEventListener: on },
+           fire: (type, target) => handlers[type] && handlers[type]({ type, target }) };
 }
 
 function makeDocument() {
@@ -359,6 +399,32 @@ test("park: an existing 'Guardian Parked' folder and today's folder are reused, 
   eq([folders(c, "Guardian Parked").length, folders(c, today()).length, c.state.bookmarks.filter(n => n.parentId === "51").length], [1, 1, 3], "folders reused");
 });
 
+test("park: a plain bookmark (a URL) titled 'Guardian Parked' is not the folder: a folder is made and used", async () => {
+  at(BASE);
+  const pre = [{ id: "50", parentId: "1", title: "Guardian Parked", url: "https://notes.example/guardian-parked" }];
+  const old = tab("https://a.example/old", 80 * HOUR);
+  const c = makeChrome({ tabs: [front(), old], bookmarks: pre });
+  const stats = await boot(c).runSweep();
+  eq([fate(c, old), stats.parked, stats.skipped.error || 0], ["closed", 1, 0], "parked without error");
+  const [root] = folders(c, "Guardian Parked"), [day] = folders(c, today()), [bm] = bookmarksFor(c, old.url);
+  assert(root && day && bm, "a real folder, today's folder and the bookmark must exist");
+  eq([root.id !== "50", day.parentId, bm.parentId], [true, root.id, day.id], "the bookmark sits in the new folder, not under the URL bookmark");
+  eq(c.state.bookmarks.filter(n => n.id === "50").length, 1, "the user's own bookmark is left alone");
+});
+
+test("park: when a bookmark and the real folder share the title 'Guardian Parked', the folder is used, none is created", async () => {
+  at(BASE);
+  const pre = [{ id: "50", parentId: "1", title: "Guardian Parked", url: "https://notes.example/" }, { id: "51", parentId: "2", title: "Guardian Parked" },
+               { id: "52", parentId: "51", title: today(), url: "https://a-bookmark-named-like-today.example/" }];
+  const old = tab("https://a.example/old", 80 * HOUR);
+  const c = makeChrome({ tabs: [front(), old], bookmarks: pre });
+  await boot(c).runSweep();
+  eq(folders(c, "Guardian Parked").map(f => f.id), ["51"], "no second folder");
+  const [day] = folders(c, today()), [bm] = bookmarksFor(c, old.url);
+  assert(day && bm, "today's folder and the bookmark exist");
+  eq([day.parentId, day.id !== "52", bm.parentId], ["51", true, day.id], "today's folder is a folder under 51, not the bookmark named like today");
+});
+
 test("park: a tab with no title is bookmarked under its URL", async () => {
   at(BASE);
   const t = tab("https://a.example/untitled", 80 * HOUR, { title: "" });
@@ -406,6 +472,34 @@ never("a site the user typed with www, a scheme, capitals, a path or a port", id
   ["https://www.typed.example/a", "https://typed.example/b", "https://docs.pasted.example/doc/1", "https://shout.example/", "http://ported.example:8080/app"].map(u => tab(u, idle)),
   { advanced: true, neverTouch: ["www.typed.example", "https://Docs.Pasted.example/some/page", "SHOUT.example", "ported.example:8080"] });
 
+for (const [what, stored] of [["an empty list", []], ["a list of blank lines", ["", "  ", "\t"]], ["something that is not a list", "claude.ai"]]) {
+  never(`${what} saved as the never-touch list means the standard list (claude.ai, chatgpt.com)`, idle =>
+    [tab("https://claude.ai/chat/1", idle), tab("https://chatgpt.com/c/1", idle), tab("https://meet.google.com/abc", idle)],
+    { advanced: true, neverTouch: stored });
+}
+
+test("never-touch: with the stored list empty, getSettings reports the standard list, and a real entry is honoured on its own", async () => {
+  const s = await boot(makeChrome({ sync: { advanced: true, neverTouch: [] } })).getSettings();
+  eq(s.neverTouch, ["claude.ai", "chatgpt.com", "chat.openai.com", "meet.google.com", "zoom.us", "mail.google.com", "calendar.google.com"], "standard list");
+  const s2 = await boot(makeChrome({ sync: { advanced: true, neverTouch: ["mine.example"] } })).getSettings();
+  eq(s2.neverTouch, ["mine.example"], "a list the user typed is kept as is");
+});
+
+test("options: clearing the never-touch box and saving stores the standard list and shows it again", async () => {
+  const c = makeChrome({ sync: { advanced: true, neverTouch: ["mine.example"] } });
+  const doc = makeDocument();
+  boot(c, "options.js", { document: doc, ...noTimers() }); await tick(20);
+  eq(doc.els.neverTouch.value, "mine.example", "form shows the saved list");
+  doc.radio("normal").checked = true; doc.els.neverTouch.value = " \n\n   \n";
+  await doc.els.save.handlers.click();
+  const want = ["claude.ai", "chatgpt.com", "chat.openai.com", "meet.google.com", "zoom.us", "mail.google.com", "calendar.google.com"];
+  eq(c.storage.sync.data.neverTouch, want, "stored list");
+  eq(doc.els.neverTouch.value, want.join("\n"), "the box shows what will be used");
+  eq((await boot(c).getSettings()).neverTouch, want, "the worker sees it");
+  const html = readFile(DIR + "/options.html");
+  assert(/Leave empty to use the standard list/.test(html), "options page says what an empty box means");
+});
+
 test("never-touch matching is exact: look-alike hosts and mentions in the path are NOT protected", async () => {
   at(BASE);
   const fakes = ["https://notclaude.ai/", "https://claude.ai.evil.example/", "https://evilchatgpt.com/", "https://a.example/?next=https://claude.ai/", "https://a.example/claude.ai"].map(u => tab(u, 2 * HOUR));
@@ -426,6 +520,73 @@ test("mixed strip: only ordinary idle tabs are touched, across two windows", asy
   eq(keep.map(t => fate(c, t)), keep.map(() => "untouched"), "protected and fresh tabs");
   eq(sleepy.map(t => fate(c, t)), ["asleep", "asleep"], "sleepy tabs"); eq(old.map(t => fate(c, t)), ["closed", "closed"], "old tabs");
   eq([stats.looked, stats.slept, stats.parked, stats.skipped], [11, 2, 2, { active: 2, pinned: 1, audible: 1, "never-touch": 2 }], "stats");
+});
+
+// ============================== unsaved form text ===========================================
+// content.js tells the worker {type: "dirty", dirty: true/false} from the tab it runs in.
+const typed = (c, t, dirty = true) => { const r = c.runtime.onMessage.fire({ type: "dirty", dirty }, { tab: { id: t.id } }, () => {}); return r; };
+
+// Checked at both ages (sleep and park) beside a control tab of the same age, like the never-touch rules.
+for (const [label, idle, want] of [["2 h idle", 2 * HOUR, "asleep"], ["30 d idle", 30 * DAY, "closed"]]) {
+  test(`unsaved form: a tab reported dirty is skipped as 'unsaved-form'; once clear it is treated normally (${label})`, async () => {
+    at(BASE);
+    const draft = tab("https://a.example/draft", idle), control = tab("https://a.example/control", idle);
+    const c = makeChrome({ tabs: [front(), draft, control] });
+    const bg = boot(c);
+    typed(c, draft); await tick(40);
+    const stats = await bg.runSweep();
+    eq([fate(c, draft), fate(c, control), stats.skipped["unsaved-form"], touched(c, draft).length], ["untouched", want, 1, 0], "while dirty");
+    c.restartWorker(); const bg2 = boot(c);          // the memory of unsaved text survives a worker restart
+    at(clock.t + 5 * MIN);
+    const again = await bg2.runSweep();
+    eq([fate(c, draft), again.skipped["unsaved-form"]], ["untouched", 1], "after a worker restart");
+    typed(c, draft, false); await tick(40);          // the form was sent (or the page left)
+    at(clock.t + 5 * MIN);
+    const after = await bg2.runSweep();
+    eq([fate(c, draft), after.skipped["unsaved-form"] || 0], [want, 0], "once clear");
+  });
+}
+
+test("unsaved form: closing the tab, or navigating it to a new page, forgets the unsaved text; other tabs keep theirs", async () => {
+  at(BASE);
+  const a = tab("https://a.example/a", 2 * HOUR), b = tab("https://a.example/b", 2 * HOUR), d = tab("https://a.example/d", 2 * HOUR);
+  const c = makeChrome({ tabs: [front(), a, b, d] });
+  const bg = boot(c);
+  typed(c, a); typed(c, b); typed(c, d); await tick(60);
+  c.tabs.onUpdated.fire(a.id, { status: "loading" }, {}); await tick(40);       // a navigates away
+  c.tabs.onUpdated.fire(b.id, { title: "renamed" }, {}); await tick(40);        // b only changed title
+  await c.tabs.remove(d.id); await tick(40);                                      // d closed by the user
+  const stats = await bg.runSweep();
+  eq([fate(c, a), fate(c, b), stats.skipped["unsaved-form"]], ["asleep", "untouched", 1], "fates");
+  eq(c.storage.session.data.dirtyTabs, { [b.id]: true }, "only b is remembered");
+});
+
+test("unsaved form: the dirty message is answered, and a message with no tab (not from a page) is ignored", async () => {
+  const c = makeChrome({ tabs: [front()] });
+  boot(c);
+  let answer; c.runtime.onMessage.fire({ type: "dirty", dirty: true }, { tab: { id: 5 } }, r => { answer = r; }); await tick(40);
+  eq([answer, c.storage.session.data.dirtyTabs], [true, { 5: true }], "from a page");
+  const r = c.runtime.onMessage.fire({ type: "dirty", dirty: true }, {}, () => {}); await tick(40);
+  eq([r, c.storage.session.data.dirtyTabs], [[undefined], { 5: true }], "from nowhere");
+});
+
+test("content script: typing marks the page dirty once; sending the form or leaving the page clears it; ticking a box does not count", async () => {
+  const p = makePage();
+  boot(p.chrome, "content.js", { document: p.document, window: p.window });
+  p.fire("input", p.el("INPUT", { type: "checkbox" })); p.fire("input", p.el("SELECT")); p.fire("input", p.el("INPUT", { type: "submit" }));
+  eq(p.sent, [], "a tick or a pick is not unsaved text");
+  p.fire("input", p.el("TEXTAREA")); p.fire("input", p.el("TEXTAREA")); p.fire("input", p.el("INPUT", { type: "text" }));
+  eq(p.sent, [{ type: "dirty", dirty: true }], "dirty, said once");
+  p.fire("submit", p.el("FORM"));
+  eq(p.sent.length, 2); eq(p.sent[1], { type: "dirty", dirty: false }, "sent: clean");
+  p.fire("input", p.el("DIV", { isContentEditable: true })); p.fire("input", p.el("INPUT", {}));   // no type = text
+  eq(p.sent.length, 3); eq(p.sent[2], { type: "dirty", dirty: true }, "edited again");
+  p.fire("pagehide");
+  eq(p.sent.length, 4); eq(p.sent[3], { type: "dirty", dirty: false }, "leaving the page");
+  p.fire("pagehide");
+  eq(p.sent.length, 4, "already clean: nothing more to say");
+  const src = readFile(DIR + "/content.js");
+  assert(!/\.value|innerText|textContent|location\./.test(src), "content.js never reads what was typed or where");
 });
 
 // ============================== counts ======================================================
@@ -645,19 +806,65 @@ test("popup: shows tabs awake / total and today's slept and parked counts; 'Tidy
   const bg = boot(c);
   await bg.runSweep();
   const doc = makeDocument();
-  boot(c, "popup.js", { document: doc }); await tick(40);
+  const tm = timers();
+  boot(c, "popup.js", { document: doc, setTimeout: tm.setTimeout, clearTimeout: tm.clearTimeout }); await tick(40);
   const text = id => String(doc.els[id].textContent);
   eq([text("total"), text("awake"), text("slept"), text("parked"), doc.els.enabled.checked], ["4", "2", "2", "1", true], "popup numbers");
   assert(/4 tabs looked at/.test(text("last")) || /5 tabs looked at/.test(text("last")), "last-check line: " + text("last"));
   at(clock.t + 15 * MIN);   // tab 4 is now 65 min idle
   await doc.els.sweep.handlers.click(); await tick(40);
-  eq([text("sweep"), text("slept"), text("awake")], ["Done: 1 to sleep, 0 parked", "3", "1"], "after Tidy up now");
+  eq([text("sweep"), text("slept"), text("awake"), text("error"), doc.els.sweep.disabled], ["Done: 1 to sleep, 0 parked", "3", "1", "", false], "after Tidy up now");
+  eq([tm.set.length, tm.cleared.length], [1, 1], "the 20 s guard was armed and then cleared");
+  eq(tm.set[0].ms, 20000, "guard length");
+});
+
+test("popup: 'Tidy up now' never sticks on 'Tidying…': a sweep that throws, no reply, or no reply in 20 s", async () => {
+  at(BASE);
+  const text = (doc, id) => String(doc.els[id].textContent);
+  // 1. the worker throws: it answers {error}, the popup says so and the button comes back
+  const c1 = makeChrome({ tabs: [front(), tab("https://a.example/1", 2 * HOUR)] });
+  boot(c1);
+  c1.storage.session.get = async () => { throw new Error("session storage is on fire"); };   // popup.js itself never touches it
+  const reply = await c1.runtime.sendMessage({ type: "sweep" });
+  eq(reply, { error: "session storage is on fire" }, "the worker answers with the error");
+  const d1 = makeDocument(), t1 = timers();
+  boot(c1, "popup.js", { document: d1, setTimeout: t1.setTimeout, clearTimeout: t1.clearTimeout }); await tick(40);
+  await d1.els.sweep.handlers.click(); await tick(40);
+  eq([text(d1, "sweep"), text(d1, "error"), d1.els.sweep.disabled], ["Tidy up now", "Could not tidy up: session storage is on fire", false], "after a throw");
+  eq(t1.cleared.length, 1, "guard cleared");
+  // 2. no worker is listening: sendMessage resolves with nothing
+  const c2 = makeChrome({ tabs: [front()] });
+  const d2 = makeDocument(), t2 = timers();
+  boot(c2, "popup.js", { document: d2, setTimeout: t2.setTimeout, clearTimeout: t2.clearTimeout }); await tick(40);
+  await d2.els.sweep.handlers.click(); await tick(40);
+  eq([text(d2, "sweep"), /Could not tidy up: /.test(text(d2, "error")), d2.els.sweep.disabled], ["Tidy up now", true, false], "with no reply");
+  // 3. a worker that takes the message and never answers: the 20 s guard fires
+  const c3 = makeChrome({ tabs: [front()] });
+  c3.runtime.onMessage.addListener(() => true);
+  const d3 = makeDocument(), t3 = timers(true);
+  boot(c3, "popup.js", { document: d3, setTimeout: t3.setTimeout, clearTimeout: t3.clearTimeout }); await tick(40);
+  await d3.els.sweep.handlers.click(); await tick(40);
+  eq([text(d3, "sweep"), text(d3, "error"), d3.els.sweep.disabled], ["Tidy up now", "Could not tidy up: no answer after 20 seconds", false], "after the guard");
+  eq(t3.set.map(x => x.ms), [20000], "one guard of 20 s");
+  // 4. and after any of those, the next click works
+  c1.storage.session.get = makeChrome().storage.session.get;
+  await d1.els.sweep.handlers.click(); await tick(40);
+  eq([text(d1, "sweep"), text(d1, "error")], ["Done: 1 to sleep, 0 parked", ""], "next click");
+});
+
+test("popup: every message type is answered, an unknown one too is not left hanging", async () => {
+  const c = makeChrome({ tabs: [front()] });
+  boot(c);
+  eq(await c.runtime.sendMessage({ type: "badge" }), true, "badge");
+  const p = await c.runtime.sendMessage({ type: "pulse" });
+  assert(p && p.link && p.link.ok === false, "pulse answers with its link record");
+  eq(await c.runtime.sendMessage({ type: "nonsense" }), undefined, "unknown: Chrome resolves with nothing, the popup treats that as an error");
 });
 
 test("options: saving 'aggressive' changes what the worker does; advanced values are stored and clamped", async () => {
   const c = makeChrome();
   const doc = makeDocument();
-  boot(c, "options.js", { document: doc, setTimeout: () => 0 }); await tick(20);
+  boot(c, "options.js", { document: doc, ...noTimers() }); await tick(20);
   eq([doc.radio("normal").checked, doc.els.sleepAfterMin.value, doc.els.parkAfterHours.value], [true, 60, 72], "form shows defaults");
   assert(/claude\.ai/.test(doc.els.neverTouch.value) && /chatgpt\.com/.test(doc.els.neverTouch.value), "form lists the default never-touch sites");
   doc.radio("aggressive").checked = true;
@@ -675,13 +882,17 @@ test("options: saving 'aggressive' changes what the worker does; advanced values
 test("manifest: MV3, files exist, and every chrome.* API the code calls is covered by a permission", async () => {
   const m = JSON.parse(readFile(DIR + "/manifest.json"));
   eq(m.manifest_version, 3, "manifest_version");
-  const files = [m.background.service_worker, m.action.default_popup, m.options_page, "popup.js", "options.js"];
+  const files = [m.background.service_worker, m.action.default_popup, m.options_page, "popup.js", "options.js", ...m.content_scripts.flatMap(cs => cs.js)];
   for (const f of files) assert(readFile(DIR + "/" + f).length > 0, "missing file " + f);
+  eq(m.content_scripts, [{ matches: ["http://*/*", "https://*/*"], js: ["content.js"], run_at: "document_idle", all_frames: false }],
+     "content.js runs on web pages only, top frame only, once the page is idle");
+  assert(!m.permissions.includes("scripting") && !m.host_permissions.some(h => /\*/.test(h.split("//")[1].split("/")[0])),
+         "no scripting permission and no host permission on the web is needed for a declared content script");
   const needs = { tabs: "tabs", bookmarks: "bookmarks", storage: "storage", alarms: "alarms" }, free = ["runtime", "action", "windows"];
   const port = /guardianPort:\s*(\d+)/.exec(readFile(DIR + "/background.js"))[1];
   eq(m.host_permissions, [`http://127.0.0.1:${port}/*`], "the only host the extension may talk to is Guardian on this machine");
   const used = new Set();
-  for (const f of ["background.js", "popup.js", "options.js"]) for (const hit of readFile(DIR + "/" + f).matchAll(/chrome\.(\w+)\./g)) used.add(hit[1]);
+  for (const f of ["background.js", "popup.js", "options.js", "content.js"]) for (const hit of readFile(DIR + "/" + f).matchAll(/chrome\.(\w+)\./g)) used.add(hit[1]);
   for (const ns of used) assert(free.includes(ns) || m.permissions.includes(needs[ns]), `chrome.${ns} is used but not permitted by the manifest`);
   assert(m.action, "chrome.action needs an 'action' key");
   for (const page of [m.action.default_popup, m.options_page]) {
@@ -693,13 +904,27 @@ test("manifest: MV3, files exist, and every chrome.* API the code calls is cover
 // ---- run -------------------------------------------------------------------------------------
 let failed = 0;
 print(`Guardian extension logic tests (extension at: ${DIR})`);
-for (const { name, fn } of cases) {
-  let outcome = "did not finish (a promise never settled)", note = "";
-  fn().then(v => { outcome = null; note = typeof v === "string" ? `  [${v}]` : ""; }, e => { outcome = (e && e.message) || String(e); });
-  drainMicrotasks();
+// Start a case; its result is read after settle(), so a promise that never settles is a FAIL.
+const start = fn => {
+  const r = { outcome: "did not finish (a promise never settled)", note: "" };
+  fn().then(v => { r.outcome = null; r.note = typeof v === "string" ? `  [${v}]` : ""; }, e => { r.outcome = (e && e.message) || String(e); });
+  return r;
+};
+const judge = (name, { outcome, note }) => {
   if (outcome) failed++;
   print(`${outcome ? "FAIL" : "PASS"}  ${name}${outcome ? "\n        " + outcome : note}`);
+};
+const finish = () => {
+  print(`\n${cases.length - failed} of ${cases.length} cases passed`);
+  if (failed) throw new Error(`${failed} case(s) FAILED`);
+  print("OK");
+};
+if (NODE) {
+  (async () => {
+    for (const { name, fn } of cases) { const r = start(fn); await settle(); judge(name, r); }
+    finish();
+  })().catch(e => { console.error(e.message || e); process.exit(1); });
+} else {
+  for (const { name, fn } of cases) { const r = start(fn); settle(); judge(name, r); }
+  finish();
 }
-print(`\n${cases.length - failed} of ${cases.length} cases passed`);
-if (failed) throw new Error(`${failed} case(s) FAILED`);
-print("OK");

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Guardian for Chrome",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "description": "Puts tabs you are done with to sleep, parks tabs untouched for days into a bookmark folder, and steps aside when the Mac is struggling. Nothing is lost.",
   "permissions": [
     "tabs",
@@ -12,6 +12,14 @@
   "background": {
     "service_worker": "background.js"
   },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
   "action": {
     "default_popup": "popup.html",
     "default_title": "Guardian",
