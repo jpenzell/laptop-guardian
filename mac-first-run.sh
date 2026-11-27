@@ -17,7 +17,12 @@ run() { echo; echo "### $*"; "$@"; echo "### exit $?"; }
 run python3 test_guardian.py
 run python3 test_scratch.py
 run python3 test_archive.py
-run /System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc chrome-extension/test_logic_jsc.js
+JSC=/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc
+if [ -x "$JSC" ]; then run "$JSC" chrome-extension/test_logic_jsc.js
+elif command -v node >/dev/null; then run node chrome-extension/test_logic_jsc.js
+else echo "### (no jsc or node: extension logic tests skipped)"; fi
+run python3 guardian.py --version
+run python3 guardian.py update --check
 run python3 guardian.py doctor
 run python3 guardian.py status -n 20
 run python3 guardian.py watch --once --dry-run

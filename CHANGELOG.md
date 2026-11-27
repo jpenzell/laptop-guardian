@@ -1,0 +1,97 @@
+# Changelog
+
+Guardian was developed from 2026-11-10 to 2026-11-23 inside the `imagination-applied`
+repository and moved here as one commit on 2026-11-23. The history below is reconstructed
+from that branch's commit messages, so the fixes the README used to point at "in the git log"
+are still on record.
+
+## 1.0.0 (2026-11-27)
+
+The close-out release. Everything below ran on two Macs for two weeks first.
+
+- `guardian.py update` fetches the newest version, fast-forwards, runs the three test files
+  on this Mac, rebuilds the menu bar app and reinstalls the helper (which also repairs the
+  Python path after an Apple tools update). `update --check` only looks. The helper checks
+  once a day and the shield shows "Update Guardian (N new changes)" when there is something;
+  nothing is pulled until that is clicked.
+- The diary rolls over monthly (`events-YYYY-MM.jsonl`, `samples-YYYY-MM.tsv`), early at
+  64 MB, and keeps six months. Reports read across the seam.
+- Sleep and wake: a gap of more than three sampling intervals restarts the hot/idle clocks and
+  the swap/disk histories, so a process that was busy when the lid closed is not reniced on
+  the first sample after waking and no false fast-drop alert follows.
+- Notifications are shown by the menu bar app under Guardian's own name and icon when it is
+  running; the helper falls back to the old way (osascript, "Script Editor") within twenty
+  seconds if the app does not take them.
+- Basic and advanced mode. The shield opens in Basic: the headline, what needs a look, the
+  three biggest users of memory, the one-click fixes, pause, the report and the check-up, and
+  settings for mode and notifications. "Show advanced settings and tools" adds refresh
+  consent per app, auto-trim, archive offers, threads, fresh-thread hand-off, the AI
+  diagnosis and the log folder.
+- Signing and notarization in `menubar/build.sh` via `GUARDIAN_SIGN_IDENTITY` and
+  `GUARDIAN_NOTARY_PROFILE`; ad hoc signing stays the default.
+- `install.sh`: a one-line install for a fresh Mac.
+- Chrome extension 0.4.0: parking survives a plain bookmark named "Guardian Parked"; the
+  popup never sticks on "Tidying"; a tab with unsaved form text is left alone; an emptied
+  never-touch list falls back to the standard one.
+- `--version`, and `doctor` says whether a newer version is published.
+
+## 2026-11-23 (branch tip fc7d36f, 91da01c, 3d2a1de, d1adb8e)
+
+- Ready for an older second Mac: the menu bar app builds for the Mac it is built on (floor
+  10.15; row pictures and section headers degrade on macOS 11 and 12); the helper names the
+  Mac by its Sharing name; directions for pre-13 System Preferences.
+- What the second Mac taught; examples no longer name the owner.
+- License: PolyForm Noncommercial 1.0.0 for personal use, a commercial license from
+  TheaterThink LLC for business use.
+- Moved to its own repository.
+
+## 2026-11-17 (0b2d513, 9f56c66)
+
+- A refresh waiting for a quiet moment that never comes asks (keep waiting / refresh now /
+  stop waiting) instead of lapsing; lapses by itself only after 12 hours.
+- An app's virtual machine (Claude's Cowork VM) is counted under the app.
+- Tests run in a throwaway folder and cannot reach the real diary or settings.
+- The report counts refreshes and trims as things Guardian did.
+
+## 2026-11-11 to 2026-11-13
+
+- Measure the lag itself (swap-in and decompression rates), say who has the RAM, and let
+  Chrome step aside; lag levels recalibrated on real readings; steadier shield; honest disk
+  alert (swap files no longer read as "disk space fell").
+- Name who is behind a slow spell; sharper early warning; fresh-thread hand-off; the
+  extension says its version and updates itself; the diary names its columns.
+- Offer a refresh in the calm after a slow spell.
+- Pages opened from the menu come to the front (shown by the app, not the background helper).
+- The fresh-thread helper is a dialog; the hand-off note is written by ChatGPT's own engine,
+  Claude as the alternative; a fresh thread in one click.
+- A signed-out AI does not stop the daily diagnosis.
+
+## 2026-11-10 (first real Mac)
+
+- Memory measured as physical footprint via libproc (`ps` RSS read 5 to 13 times low under
+  pressure on an 8 GB Mac with 9 GB of swap).
+- Classes fixed on real output: Chrome's "Aperitif Renderer" helpers, Claude Code's native
+  bundle, the ChatGPT app's embedded Codex workers, Apple silicon `pmset` output, Python.app
+  behind `/usr/bin/python3`, Electron renderers folding into their app, crashpad handlers.
+- Disk census locations as they exist on a real Mac (Codex `thread_history` SQLite, Codex and
+  Claude desktop caches, Cowork VM bundle named in the report tier).
+- The disk census runs on a worker thread; sampling never waits on `du`.
+- A failed diagnosis is not a diagnosis (retry, fallback engine, one real diagnosis a day).
+- Refresh a bloated AI app while it is idle, with consent; disk ledger, fast-drop alert,
+  caches cleared when an app quits with little disk free.
+- Offer to move unused work folders to an external drive, checked copy by copy; warn while an
+  archive has only one home and offer a second copy.
+- A folder macOS refuses to show is unknown, not empty; the helper is started as the real
+  Python program so Full Disk Access applies to it.
+- A shield in the menu bar, quieter alerts (critical by default), extension fixes.
+- Trim idle helpers, flag heavy threads, warn before a slow spell; trim on its own when memory
+  fills up fast (a switch, off by default).
+
+## 2026-11-10 (before any Mac)
+
+- 0.1: the watchdog: kernel memory-pressure level, process classes, tiered actions
+  (observe / nudge / act), diary, `ask` to Claude Code or Codex.
+- 0.2: the disk layer (`scratch.py`), the Chrome extension (sleep and park), AI-app
+  awareness (desktop apps, MCP server children, orphans), PLAN.md.
+- 0.3: autopilot (act mode + daily hygiene + bounded self-tuning + undo + live config reload).
+- 0.4: macOS desk-review fixes before the first real run; `mac-first-run.sh`.

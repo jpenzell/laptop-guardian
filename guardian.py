@@ -44,7 +44,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "1.0.0"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -236,6 +236,14 @@ DEFAULT_CONFIG = {
     "watch": ["Scratch", "Scratch Desktop"],
     "quiet_when_running": ["Keynote", "CptHost", "Microsoft PowerPoint"],
     "digest_hour": 8,
+    # Basic mode shows the few things a non-technical owner needs; advanced shows everything.
+    "menu": {"advanced": False},
+    # the helper fetches the repository once a day and says when a newer version exists;
+    # nothing is pulled until you click "Update Guardian" or run `guardian.py update`
+    "update": {"check": True, "check_hours": 24},
+    # the diary rolls over monthly (events-YYYY-MM.jsonl, samples-YYYY-MM.tsv) and keeps this
+    # many months; a file that passes the size cap mid-month rolls over early
+    "diary": {"keep_months": 6, "max_mb": 64},
     "ai": {
         "command": "auto",
         "auto_after_episodes": 3,
@@ -1071,6 +1079,23 @@ class Engine:
         self.last_notify = {}   # key -> ts
         self.strikes = defaultdict(float)
         self.prev_sample_ts = None
+        self.last_step_ts = None
+
+    def gap_threshold(self) -> float:
+        return max(300.0, 3.0 * float(self.cfg.get("interval_seconds", 30)))
+
+    def after_gap(self, now: float, gap: float):
+        """The Mac slept (or the helper was stopped) for `gap` seconds. Every "since" clock
+        would otherwise count the sleep as time spent hot or idle: a process at 95% CPU when the
+        lid closed would read as hot for eight hours and be reniced on the first sample after
+        waking. Start the clocks again; keep what was learned about pids and cooldowns."""
+        for t in self.track.values():
+            t.update(hot_since=None, idle_since=None, mem_since=None)   # last_ts stays: the next CPU
+            # reading is averaged over the whole gap, so a process that slept reads as idle
+        self.strikes.clear()
+        if self.episode is not None:
+            self.episode["start"] = now
+        self.calm = 0
 
     def _t(self, p: Proc, now: float) -> dict:
         t = self.track.get(p.pid)
@@ -1094,6 +1119,12 @@ class Engine:
         now = now or sample["ts"]
         cfg = self.cfg
         decisions = []
+        if self.last_step_ts is not None and now - self.last_step_ts > self.gap_threshold():
+            gap = now - self.last_step_ts
+            self.after_gap(now, gap)
+            decisions.append(Decision("log", None, f"woke after {int(gap / 60)} min without samples; "
+                                                   "CPU and idle clocks restarted", "wake", "info"))
+        self.last_step_ts = now
         day = datetime.fromtimestamp(now).date()
         if self.day != day:
             self.day = day
@@ -1265,15 +1296,70 @@ class Engine:
 # Effects: notify, renice, kill, log
 # --------------------------------------------------------------------------
 
+def notify_dir() -> Path:
+    return LOG_DIR / "notify"
+
+
+def menu_app_running() -> bool:
+    """Is Guardian.app (the shield) on screen right now? Then it posts the notifications, under
+    its own name and icon, instead of osascript's "Script Editor"."""
+    if not IS_MAC or not menu_installed():
+        return False
+    return subprocess.run(["pgrep", "-f", str(MENU_APP / "Contents/MacOS/Guardian")],
+                          capture_output=True).returncode == 0
+
+
+def notify_via_osascript(title: str, body: str):
+    if IS_MAC:
+        sh(["osascript", "-e", f'display notification "{body}" with title "{title}"'])
+    elif shutil.which("notify-send"):
+        sh(["notify-send", title, body])
+
+
 def notify(title: str, body: str, cfg: dict):
     if not cfg.get("notify", True):
         return
     body = body.replace("\\", "/").replace('"', "'")[:230]
     title = title.replace("\\", "/").replace('"', "'")
-    if IS_MAC:
-        sh(["osascript", "-e", f'display notification "{body}" with title "{title}"'])
-    elif shutil.which("notify-send"):
-        sh(["notify-send", title, body])
+    if menu_app_running():
+        try:
+            d = notify_dir()
+            d.mkdir(parents=True, exist_ok=True)
+            name = f"{int(time.time() * 1000)}.json"
+            tmp = d / f".{name}.tmp"
+            tmp.write_text(json.dumps({"title": title, "body": body, "ts": time.time()}))
+            os.replace(tmp, d / name)
+            return
+        except OSError:
+            pass
+    notify_via_osascript(title, body)
+
+
+def notify_sweep(max_age: float = 20.0) -> int:
+    """A notification handed to the menu bar app that it has not shown within `max_age` seconds
+    (it quit, or it is an older build without this feature) is shown the old way instead."""
+    try:
+        names = [n for n in os.listdir(notify_dir()) if n.endswith(".json") and not n.startswith(".")]
+    except OSError:
+        return 0
+    shown = 0
+    for n in names:
+        path = notify_dir() / n
+        try:
+            rec = json.loads(path.read_text())
+            age = time.time() - float(rec.get("ts") or 0)
+        except (OSError, ValueError, TypeError):
+            rec, age = None, max_age + 1
+        if age < max_age:
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            continue
+        if rec and age < 3600:
+            notify_via_osascript(str(rec.get("title") or "Guardian"), str(rec.get("body") or ""))
+            shown += 1
+    return shown
 
 
 def log_event(kind: str, **fields):
@@ -2140,15 +2226,10 @@ def clear_caches_on_quit(app: str, cfg: dict):
 
 def disk_trend(hours: float):
     """Change in free space over the last N hours from the 30 s samples (GB, or None)."""
-    if not SAMPLES_PATH.exists():
-        return None
-    cutoff = datetime.now() - timedelta(hours=hours)
     vals = []
-    for line in SAMPLES_PATH.read_text().splitlines()[1:]:
-        parts = line.split("\t")
+    for parts in read_samples(hours):
         try:
-            if datetime.fromisoformat(parts[0]) >= cutoff:
-                vals.append(float(parts[6]))
+            vals.append(float(parts[6]))
         except (ValueError, IndexError):
             continue
     return round(vals[-1] - vals[0], 1) if len(vals) >= 2 else None
@@ -3745,6 +3826,9 @@ def build_state(cfg: dict, snap: dict, menu: dict) -> dict:
                             for a, st in sorted((menu.get("refresh_state") or {}).items()) if refresh_waiting(st)],
         "trim": menu.get("trim") or [],
         "chrome_running": "Google Chrome" in running,
+        "update_behind": (menu.get("update") or {}).get("behind") or 0,
+        "update_remote": (menu.get("update") or {}).get("remote"),
+        "advanced": bool((cfg.get("menu") or {}).get("advanced")),
         "settings": {"mode": cfg["mode"], "notify": bool(cfg.get("notify", True)),
                      "notify_level": cfg.get("notify_level", "important"),
                      "refresh": dict(rcfg.get("apps") or {}),
@@ -3822,6 +3906,7 @@ MENU_SETTINGS = {
                       "all": {"notify": True, "notify_level": "all"}, "none": {"notify": False}},
     "archive_offer": {True: {"archive": {"offer": True}}, False: {"archive": {"offer": False}}},
     "trim_auto": {True: {"trim": {"auto": True}}, False: {"trim": {"auto": False}}},
+    "menu_advanced": {True: {"menu": {"advanced": True}}, False: {"menu": {"advanced": False}}},
 }
 
 
@@ -4046,6 +4131,18 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
     elif action == "report":
         _show_text("report-now.md", render_report(24), "Today's report")
         say("Opened today's report.")
+    elif action == "update":
+        def job(cfg=cfg):
+            lines = []
+            rec = update_apply(cfg, Path(__file__), tests=True, restart="kickstart", say=lines.append)
+            if rec.get("pull") and rec["pull"].get("ok") and not rec.get("reverted"):
+                say(f"Updated to {rec['pull']['to']}; the helper is restarting.")
+            else:
+                say(lines[-1] if lines else "Nothing to update.", ok=bool(rec.get("check", {}).get("behind") == 0))
+            menu["update"] = {"behind": 0 if rec.get("pull", {}) and rec["pull"].get("ok") else
+                              (rec.get("check") or {}).get("behind"), "checked": time.time(),
+                              "remote": (rec.get("check") or {}).get("remote")}
+        later(job, "Updating Guardian (a minute or two)...")
     elif action == "doctor":
         later(lambda: (_show_text("doctor-now.txt", _captured(lambda: doctor(cfg, Path(__file__))), "Check-up"),
                        say("Opened the check-up.")), "Running the check-up...")
@@ -4181,19 +4278,140 @@ def print_status(cfg: dict, snap: dict, n: int = 12):
 # Watch loop (what launchd runs)
 # --------------------------------------------------------------------------
 
-def read_events(hours: float) -> list:
-    if not EVENTS_PATH.exists():
-        return []
+def diary_files(current: Path, hours: float) -> list:
+    """The current diary file plus the monthly archives that can still hold entries inside the
+    window, oldest first. Archives are named <stem>-YYYY-MM<suffix> (a mid-month size rollover
+    adds -HHMM); a month is read when its last day is inside the window."""
     cutoff = datetime.now() - timedelta(hours=hours)
     out = []
-    for line in EVENTS_PATH.read_text().splitlines():
-        try:
-            rec = json.loads(line)
-            if datetime.fromisoformat(rec["ts"]) >= cutoff:
-                out.append(rec)
-        except Exception:
+    try:
+        names = os.listdir(current.parent)
+    except OSError:
+        names = []
+    pat = re.compile(re.escape(current.stem) + r"-(\d{4})-(\d{2})(?:-\d{4})?" + re.escape(current.suffix) + "$")
+    for n in sorted(names):
+        m = pat.match(n)
+        if not m:
             continue
+        y, mo = int(m.group(1)), int(m.group(2))
+        first_of_next = datetime(y + (mo == 12), mo % 12 + 1, 1)
+        if first_of_next >= cutoff:
+            out.append(current.parent / n)
+    if current.exists():
+        out.append(current)
     return out
+
+
+def read_events(hours: float) -> list:
+    cutoff = datetime.now() - timedelta(hours=hours)
+    out = []
+    for path in diary_files(EVENTS_PATH, hours):
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                rec = json.loads(line)
+                if datetime.fromisoformat(rec["ts"]) >= cutoff:
+                    out.append(rec)
+            except Exception:
+                continue
+    return out
+
+
+def read_samples(hours: float) -> list:
+    """Rows of samples.tsv (split on tabs, header dropped) inside the window, oldest first,
+    across the monthly archives too."""
+    cutoff = datetime.now() - timedelta(hours=hours)
+    out = []
+    for path in diary_files(SAMPLES_PATH, hours):
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if line.startswith("ts\t"):
+                continue
+            parts = line.split("\t")
+            try:
+                if datetime.fromisoformat(parts[0]) >= cutoff:
+                    out.append(parts)
+            except (ValueError, IndexError):
+                continue
+    return out
+
+
+def _first_record_month(path: Path):
+    """YYYY-MM of the first dated line in a diary file, or None."""
+    try:
+        with path.open() as f:
+            for line in f:
+                if line.startswith("ts\t") or not line.strip():
+                    continue
+                ts = json.loads(line)["ts"] if line.startswith("{") else line.split("\t")[0]
+                return datetime.fromisoformat(ts).strftime("%Y-%m")
+    except Exception:
+        return None
+    return None
+
+
+def rotate_diary(now: datetime = None, cfg: dict = None) -> list:
+    """Roll events.jsonl and samples.tsv over to monthly archives and drop archives older than
+    `diary.keep_months`. Done when a file's first entry is from an earlier month than today,
+    or when it has passed `diary.max_mb`. Returns the archive paths written. Both diary
+    files are appended to by the helper; a rename is atomic, so at worst one line lands in
+    the new file with the old month's date, which every reader tolerates."""
+    now = now or datetime.now()
+    dcfg = (cfg or {}).get("diary") or DEFAULT_CONFIG["diary"]
+    this_month = now.strftime("%Y-%m")
+    written = []
+    for path in (EVENTS_PATH, SAMPLES_PATH):
+        if not path.exists():
+            continue
+        first = _first_record_month(path)
+        try:
+            size_mb = path.stat().st_size / 1e6
+        except OSError:
+            continue
+        if first and first < this_month:
+            target = path.with_name(f"{path.stem}-{first}{path.suffix}")
+        elif size_mb >= dcfg["max_mb"]:
+            target = path.with_name(f"{path.stem}-{this_month}-{now:%H%M}{path.suffix}")
+        else:
+            continue
+        try:
+            if target.exists():          # a second rollover into the same month: append
+                with target.open("a") as out, path.open() as src:
+                    for line in src:
+                        if not line.startswith("ts\t"):
+                            out.write(line)
+                path.unlink()
+            else:
+                os.replace(path, target)
+            written.append(target)
+        except OSError as e:
+            log_event("error", error=repr(e), job="diary-rotate")
+    _header_checked.discard(str(SAMPLES_PATH))
+    # prune
+    months = now.year * 12 + (now.month - 1) - int(dcfg["keep_months"])
+    keep_from = f"{months // 12:04d}-{months % 12 + 1:02d}"          # the oldest month kept
+    for path in (EVENTS_PATH, SAMPLES_PATH):
+        pat = re.compile(re.escape(path.stem) + r"-(\d{4}-\d{2})(?:-\d{4})?" + re.escape(path.suffix) + "$")
+        try:
+            names = os.listdir(path.parent)
+        except OSError:
+            continue
+        for n in names:
+            m = pat.match(n)
+            if m and m.group(1) < keep_from:
+                try:
+                    (path.parent / n).unlink()
+                except OSError:
+                    pass
+    if written:
+        log_event("diary", rotated=[p.name for p in written])
+    return written
 
 
 def parse_simulate(spec: str) -> dict:
@@ -4248,6 +4466,7 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
         deadline = time.time() + cfg["interval_seconds"]
         while True:
             try:
+                notify_sweep()
                 changed = False
                 for req in read_requests():
                     try:
@@ -4280,8 +4499,38 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
         if e["kind"] == "hygiene":
             last_hygiene = datetime.fromisoformat(e["ts"]).timestamp()
             break
+    last_cycle = time.time()
+    rotated_day = None
+    menu["update"] = {"behind": None, "checked": 0.0, "remote": None}
     while True:
         try:
+            # ---- the lid was closed (or the helper was stopped): histories that read time as
+            # a steady 30 s beat would otherwise see a cliff and raise false alarms
+            gap = time.time() - last_cycle
+            if gap > max(300.0, 3.0 * cfg["interval_seconds"]):
+                log_event("wake", gap_s=int(gap))
+                swap_hist.clear()
+                disk_hist.clear()
+                lag_state.clear()
+                fault_prev, fault_ts = {}, time.time()
+            last_cycle = time.time()
+            # ---- the diary rolls over monthly (checked once a day, cheap)
+            if datetime.now().date() != rotated_day:
+                rotated_day = datetime.now().date()
+                rotate_diary(cfg=cfg)
+            # ---- is a newer version published? (daily, in the background, never pulled by itself)
+            ucfg = cfg.get("update") or DEFAULT_CONFIG["update"]
+            if not once and ucfg.get("check", True) and background is not None and not background.busy() \
+                    and time.time() - menu["update"]["checked"] > ucfg.get("check_hours", 24) * 3600:
+                menu["update"]["checked"] = time.time()
+
+                def update_check_job():
+                    chk = update_check(timeout=60)
+                    menu["update"].update(behind=chk["behind"], remote=chk["remote"], checked=time.time())
+                    menu["dirty"] = True
+                    if chk["behind"]:
+                        log_event("update", available=chk["behind"], remote=chk["remote"])
+                background.submit("update-check", update_check_job)
             # live config reload (autopilot tuning, `config --set`, `autopilot on/off`)
             mt = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.exists() else None
             if mt != cfg_mtime:
@@ -4480,16 +4729,7 @@ def summarize(hours: float) -> dict:
     for e in actions + notifies:
         if e.get("proc"):
             offenders[e["proc"]["key"]] += 1
-    samples = []
-    if SAMPLES_PATH.exists():
-        cutoff = datetime.now() - timedelta(hours=hours)
-        for line in SAMPLES_PATH.read_text().splitlines()[1:]:
-            parts = line.split("\t")
-            try:
-                if datetime.fromisoformat(parts[0]) >= cutoff:
-                    samples.append(parts)
-            except Exception:
-                continue
+    samples = read_samples(hours)
     warn_samples = sum(1 for p in samples if p[1] not in ("1", "None"))
     return {"hours": hours, "episodes": len(started), "episode_details": episodes, "actions": actions,
             "refreshed": refreshed, "trims": trims, "reclaims": reclaims,
@@ -4853,6 +5093,178 @@ def chrome_tabs(close_duplicates: bool = False, json_out: bool = False):
 
 
 # --------------------------------------------------------------------------
+# Versions and updates: the repository the helper runs from is also how it updates
+# --------------------------------------------------------------------------
+
+def repo_dir() -> Path:
+    return Path(__file__).resolve().parent
+
+
+def git(args: list, repo: Path = None, timeout: int = 60):
+    """(returncode, stdout) of a git command in the repository; (-1, "") when git is missing."""
+    try:
+        r = subprocess.run(["git", "-C", str(repo or repo_dir())] + list(args), capture_output=True,
+                           text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "").strip() or (r.stderr or "").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return -1, ""
+
+
+def version_info(repo: Path = None) -> dict:
+    """What is running: the release number plus the commit it came from."""
+    info = {"version": VERSION, "commit": None, "date": None, "branch": None, "dirty": None}
+    rc, out = git(["log", "-1", "--format=%h %cs"], repo, timeout=15)
+    if rc == 0 and out:
+        parts = out.split()
+        info["commit"] = parts[0]
+        info["date"] = parts[1] if len(parts) > 1 else None
+        rc, br = git(["rev-parse", "--abbrev-ref", "HEAD"], repo, timeout=15)
+        info["branch"] = br if rc == 0 else None
+        rc, st = git(["status", "--porcelain", "--untracked-files=no"], repo, timeout=15)
+        info["dirty"] = bool(st) if rc == 0 else None
+    return info
+
+
+def version_string(repo: Path = None) -> str:
+    v = version_info(repo)
+    tail = f" ({v['commit']}, {v['date']}{', edited locally' if v['dirty'] else ''})" if v["commit"] else ""
+    return f"guardian {VERSION}{tail}"
+
+
+def update_check(repo: Path = None, fetch: bool = True, timeout: int = 30) -> dict:
+    """How far behind the published version this copy is. Fetches first (quietly, bounded);
+    offline it answers from what the last fetch knew."""
+    out = {"behind": None, "ahead": None, "remote": None, "fetched": False, "error": None}
+    if fetch:
+        rc, msg = git(["fetch", "--quiet", "--depth=50", "origin"], repo, timeout=timeout)
+        out["fetched"] = rc == 0
+        if rc != 0:
+            out["error"] = msg[:200] or "could not reach the repository"
+    rc, counts = git(["rev-list", "--left-right", "--count", "HEAD...origin/main"], repo, timeout=15)
+    if rc == 0 and counts:
+        try:
+            ahead, behind = counts.split()
+            out["ahead"], out["behind"] = int(ahead), int(behind)
+        except ValueError:
+            pass
+    rc, rem = git(["log", "-1", "--format=%h", "origin/main"], repo, timeout=15)
+    if rc == 0 and rem:
+        out["remote"] = rem
+    if out["behind"] is None and not out["error"]:
+        out["error"] = "no origin/main to compare with"
+    return out
+
+
+def update_pull(repo: Path = None, force: bool = False) -> dict:
+    """Fast-forward this copy to origin/main. Refuses when there are local edits (unless
+    force, which stashes them aside as a commit on a branch named for the day) or when the
+    branch has moved in a way a fast-forward cannot follow. Returns from/to commits."""
+    repo = repo or repo_dir()
+    before = version_info(repo)
+    res = {"from": before["commit"], "to": None, "ok": False, "why": None}
+    if before["dirty"]:
+        if not force:
+            res["why"] = "there are local edits in the repository folder (git status); update --force sets them aside"
+            return res
+        stamp = datetime.now().strftime("local-edits-%Y%m%d-%H%M")
+        for cmd in (["stash", "push", "--quiet", "-m", stamp],):
+            rc, msg = git(cmd, repo)
+            if rc != 0:
+                res["why"] = f"could not set local edits aside: {msg[:200]}"
+                return res
+        res["stashed"] = stamp
+    rc, msg = git(["merge", "--ff-only", "origin/main"], repo, timeout=120)
+    if rc != 0:
+        res["why"] = f"not a fast-forward: {msg[:200]}"
+        return res
+    res["to"] = version_info(repo)["commit"]
+    res["ok"] = True
+    return res
+
+
+def run_tests(repo: Path = None, timeout: int = 600) -> dict:
+    """The three Python test files, in a throwaway working folder, as the README tells a human
+    to run them. Returns per-file ok and the last line of each."""
+    repo = repo or repo_dir()
+    out = {"ok": True, "files": {}}
+    for name in ("test_guardian.py", "test_scratch.py", "test_archive.py"):
+        if not (repo / name).exists():
+            continue
+        try:
+            r = subprocess.run([sys.executable, str(repo / name)], capture_output=True, text=True,
+                               timeout=timeout, cwd=str(repo))
+            last = (r.stderr.strip().splitlines() or r.stdout.strip().splitlines() or ["?"])[-1]
+            out["files"][name] = {"ok": r.returncode == 0, "last": last}
+            out["ok"] = out["ok"] and r.returncode == 0
+        except (OSError, subprocess.TimeoutExpired) as e:
+            out["files"][name] = {"ok": False, "last": repr(e)}
+            out["ok"] = False
+    return out
+
+
+def update_apply(cfg: dict, script: Path, force: bool = False, tests: bool = True, restart: str = "install",
+                 say=print) -> dict:
+    """The whole update: fetch, fast-forward, test, then make the running pieces use the new code.
+    `restart` is "install" from the command line (rewrites the launchd plist too, which also
+    repairs the Python path after an Apple tools update) or "kickstart" when the helper is
+    updating itself from a menu click (it cannot re-install the agent it is running as)."""
+    rec = {"check": update_check(), "pull": None, "tests": None, "menu": None, "restarted": None}
+    chk = rec["check"]
+    if chk["behind"] is None:
+        say(f"could not check for updates: {chk['error']}")
+        return rec
+    if chk["behind"] == 0:
+        say(f"{version_string()} is the newest version.")
+        return rec
+    say(f"{chk['behind']} new change{'s' if chk['behind'] != 1 else ''} published ({chk['remote']}). Updating...")
+    rec["pull"] = pull = update_pull(force=force)
+    if not pull["ok"]:
+        say(f"not updated: {pull['why']}")
+        return rec
+    say(f"now at {pull['to']} (was {pull['from']})")
+    if tests:
+        rec["tests"] = t = run_tests()
+        for name, r in t["files"].items():
+            say(f"  {'OK ' if r['ok'] else '-- '} {name}: {r['last']}")
+        if not t["ok"]:
+            git(["reset", "--hard", pull["from"]])
+            say(f"a test failed on this Mac; went back to {pull['from']}. Nothing else was changed.")
+            rec["reverted"] = True
+            return rec
+    if IS_MAC and menu_installed():
+        r = subprocess.run([sys.executable, str(script), "menu", "install"], capture_output=True, text=True,
+                           timeout=600)
+        rec["menu"] = r.returncode == 0
+        say(("rebuilt the menu bar app" if r.returncode == 0 else "could not rebuild the menu bar app: ")
+            + ("" if r.returncode == 0 else (r.stdout + r.stderr)[-300:]))
+    log_event("update", **{k: v for k, v in rec.items() if k != "tests"},
+              tests_ok=(rec["tests"] or {}).get("ok"))
+    if IS_MAC:
+        if restart == "install":
+            install(cfg, script)
+            rec["restarted"] = "install"
+        else:
+            rec["restarted"] = "kickstart"
+            sh(["launchctl", "kickstart", "-k", f"{launchctl_domain()}/{LABEL}"])
+    return rec
+
+
+def update_cmd(cfg: dict, args, script: Path):
+    if args.check:
+        chk = update_check()
+        print(version_string())
+        if chk["behind"] is None:
+            print(f"could not check: {chk['error']}")
+        elif chk["behind"] == 0:
+            print("up to date")
+        else:
+            print(f"{chk['behind']} new change{'s' if chk['behind'] != 1 else ''} published ({chk['remote']}); "
+                  f"run: guardian.py update")
+        return
+    update_apply(cfg, script, force=args.force, tests=not args.no_tests, restart="install")
+
+
+# --------------------------------------------------------------------------
 # launchd install / uninstall / doctor
 # --------------------------------------------------------------------------
 
@@ -4964,8 +5376,14 @@ def uninstall():
 
 def doctor(cfg: dict, script: Path):
     ok = lambda b: "OK " if b else "-- "
-    print(f"guardian {VERSION} doctor on {HOSTNAME} ({'macOS' if IS_MAC else sys.platform})")
+    print(f"{version_string()} doctor on {HOSTNAME} ({'macOS' if IS_MAC else sys.platform})")
     print(f"{ok(sys.version_info >= (3, 9))} python {sys.version.split()[0]} at {sys.executable}")
+    chk = update_check(timeout=20)
+    if chk["behind"] is None:
+        print(f"--  update check: {chk['error']}")
+    else:
+        print(f"{ok(chk['behind'] == 0)} version: " + ("up to date" if chk["behind"] == 0 else
+              f"{chk['behind']} new change{'s' if chk['behind'] != 1 else ''} published; run: guardian.py update"))
     if IS_MAC:
         raw = read_mac_raw()
         lvl = raw["pressure"]
@@ -5196,6 +5614,7 @@ def config_cmd(cfg: dict, args):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="guardian", description=__doc__.split("\n\n")[0])
     ap.add_argument("--config", default=str(CONFIG_PATH), help="config file (default ~/.config/guardian/config.json)")
+    ap.add_argument("--version", action="store_true", help="print the version and the commit it came from")
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("status", help="pressure, top apps, what guardian is tracking")
     p.add_argument("-n", type=int, default=12)
@@ -5245,6 +5664,10 @@ def main(argv=None):
     p.add_argument("--check", action="store_true", help="read every reachable copy and compare it with its recorded checksum")
     p.add_argument("--announce", action="store_true", help=argparse.SUPPRESS)
     sub.add_parser("doctor", help="check the install")
+    p = sub.add_parser("update", help="fetch the newest version, test it, and restart the helper and the menu bar app")
+    p.add_argument("--check", action="store_true", help="only say whether a newer version exists")
+    p.add_argument("--force", action="store_true", help="set local edits aside (git stash) first")
+    p.add_argument("--no-tests", action="store_true", help="skip the test run after pulling")
     sub.add_parser("install", help="install the launchd agent (starts at login)")
     sub.add_parser("uninstall", help="remove the launchd agent")
     sub.add_parser("pause", help="hold all notifications and actions (e.g. before a talk)")
@@ -5263,6 +5686,9 @@ def main(argv=None):
     p = sub.add_parser("autopilot", help="on | off | status: always running and optimizing on its own")
     p.add_argument("state", nargs="?", choices=["on", "off", "status"], default="status")
     args = ap.parse_args(argv)
+    if args.version:
+        print(version_string())
+        return
     cfg = load_config(Path(args.config))
     script = Path(__file__)
 
@@ -5296,6 +5722,8 @@ def main(argv=None):
         archive_cmd(cfg, args)
     elif args.cmd == "doctor":
         doctor(cfg, script)
+    elif args.cmd == "update":
+        update_cmd(cfg, args, script)
     elif args.cmd == "install":
         install(cfg, script)
     elif args.cmd == "uninstall":

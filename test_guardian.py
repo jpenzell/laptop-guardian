@@ -3063,5 +3063,250 @@ class AutopilotTests(unittest.TestCase):
             scratch.census, scratch.reclaim = saved
 
 
+
+class DiaryRotationTests(unittest.TestCase):
+    """The diary rolls over monthly and readers see across the seam."""
+
+    def setUp(self):
+        self.tmp = g.Path(tempfile.mkdtemp(dir=SANDBOX))
+        self.saved = (g.LOG_DIR, g.EVENTS_PATH, g.SAMPLES_PATH)
+        g.LOG_DIR = self.tmp
+        g.EVENTS_PATH = self.tmp / "events.jsonl"
+        g.SAMPLES_PATH = self.tmp / "samples.tsv"
+        g._header_checked.discard(str(g.SAMPLES_PATH))
+
+    def tearDown(self):
+        g.LOG_DIR, g.EVENTS_PATH, g.SAMPLES_PATH = self.saved
+
+    def write(self, when: "g.datetime", kind="decision"):
+        with g.EVENTS_PATH.open("a") as f:
+            f.write(json.dumps({"ts": when.isoformat(timespec="seconds"), "host": "t", "kind": kind}) + "\n")
+        new = not g.SAMPLES_PATH.exists()
+        with g.SAMPLES_PATH.open("a") as f:
+            if new:
+                f.write(g.SAMPLES_HEADER + "\n")
+            f.write("\t".join([when.isoformat(timespec="seconds"), "1", "50", "0", "0", "0.1", "100", "", "", "", ""]) + "\n")
+
+    def test_monthly_rollover_and_reading_across_it(self):
+        now = g.datetime(2026, 12, 2, 9, 0)
+        self.write(g.datetime(2026, 11, 29, 8, 0))
+        self.write(g.datetime(2026, 11, 30, 23, 0))
+        self.write(g.datetime(2026, 12, 1, 1, 0))          # written after midnight, before the rollover ran
+        written = g.rotate_diary(now)
+        self.assertEqual(sorted(p.name for p in written), ["events-2026-11.jsonl", "samples-2026-11.tsv"])
+        fresh = [json.loads(l) for l in g.EVENTS_PATH.read_text().splitlines()]
+        self.assertEqual([e["kind"] for e in fresh], ["diary"], "the live file starts fresh, with the rollover noted")
+        self.assertEqual(len((self.tmp / "events-2026-11.jsonl").read_text().splitlines()), 3)
+        self.write(g.datetime(2026, 12, 2, 8, 30))
+        # a reader whose window reaches into November sees both files, oldest first
+        saved_dt = g.datetime
+        class FixedNow(g.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now
+        g.datetime = FixedNow
+        try:
+            ev = [e for e in g.read_events(24 * 5) if e["kind"] != "diary"]
+            self.assertEqual([e["ts"][:10] for e in ev], ["2026-11-29", "2026-11-30", "2026-12-01", "2026-12-02"])
+            self.assertEqual([e["ts"][:10] for e in g.read_events(2) if e["kind"] != "diary"], ["2026-12-02"],
+                             "a short window reads only today")
+            rows = g.read_samples(24 * 5)
+            self.assertEqual(len(rows), 4)
+            self.assertTrue(all(not r[0].startswith("ts") for r in rows), "headers are never rows")
+            self.assertEqual(g.disk_trend(24 * 5), 0.0)
+        finally:
+            g.datetime = saved_dt
+        # a second rollover into the same month appends rather than overwriting
+        g.EVENTS_PATH.write_text(json.dumps({"ts": "2026-11-15T10:00:00", "kind": "x"}) + "\n")
+        g.rotate_diary(now)
+        self.assertEqual(len((self.tmp / "events-2026-11.jsonl").read_text().splitlines()), 4)
+
+    def test_size_cap_and_pruning(self):
+        now = g.datetime(2026, 12, 2, 9, 0)
+        cfg = {"diary": {"keep_months": 2, "max_mb": 0.001}}       # 1 KB cap for the test
+        for i in range(40):
+            self.write(g.datetime(2026, 12, 1, 1, i % 60))
+        written = g.rotate_diary(now, cfg)
+        self.assertEqual(sorted(p.name for p in written), ["events-2026-12-0900.jsonl", "samples-2026-12-0900.tsv"])
+        # archives older than keep_months go
+        for name in ("events-2026-08.jsonl", "events-2026-09.jsonl", "samples-2026-07.tsv", "events-2026-11.jsonl"):
+            (self.tmp / name).write_text("")
+        g.rotate_diary(now, cfg)
+        left = sorted(p.name for p in self.tmp.iterdir())
+        self.assertNotIn("events-2026-08.jsonl", left)
+        self.assertNotIn("events-2026-09.jsonl", left)
+        self.assertNotIn("samples-2026-07.tsv", left)
+        self.assertIn("events-2026-11.jsonl", left)
+        self.assertIn("events-2026-12-0900.jsonl", left)
+
+    def test_nothing_to_do_mid_month(self):
+        now = g.datetime(2026, 12, 20, 9, 0)
+        self.write(g.datetime(2026, 12, 2, 8, 0))
+        self.assertEqual(g.rotate_diary(now), [])
+        self.assertTrue(g.EVENTS_PATH.exists())
+
+
+class WakeTests(unittest.TestCase):
+    """After the lid was closed, nothing counts the sleep as time spent hot or idle."""
+
+    def setUp(self):
+        self.cfg = g.load_config(g.Path("/nonexistent"))
+
+    def test_hot_process_is_not_reniced_for_time_spent_asleep(self):
+        e = g.Engine(self.cfg)
+        t0 = 1e6
+        # 100% CPU for 5 minutes (cputime grows 30 s per 30 s sample), well short of the 10 min rule
+        for i in range(11):
+            procs = g.classify([P(70, "/usr/bin/python3", "python3 loop.py", ppid=400, age=100 + 30 * i,
+                                  cputime=30 * i, cpu=100)], self.cfg, UID)
+            d = e.step(sample(ts=t0 + 30 * i), procs, now=t0 + 30 * i)
+            self.assertEqual([x for x in d if x.action == "renice"], [])
+        # the Mac sleeps 8 hours; the process did almost nothing meanwhile
+        t1 = t0 + 30 * 10 + 8 * 3600
+        procs = g.classify([P(70, "/usr/bin/python3", "python3 loop.py", ppid=400, age=100 + 30 * 10 + 8 * 3600,
+                              cputime=30 * 10 + 20, cpu=100)], self.cfg, UID)
+        d = e.step(sample(ts=t1), procs, now=t1)
+        self.assertEqual([x.cls for x in d if x.action == "log"], ["wake"])
+        self.assertEqual([x for x in d if x.action == "renice"], [], "the sleep must not count as hot time")
+        self.assertIsNone(e.track[70]["hot_since"])
+        # and it takes the full ten minutes of real heat again before anything happens
+        for i in range(1, 22):
+            procs = g.classify([P(70, "/usr/bin/python3", "python3 loop.py", ppid=400, age=100 + 30 * i,
+                                  cputime=30 * 10 + 20 + 30 * i, cpu=100)], self.cfg, UID)
+            d = e.step(sample(ts=t1 + 30 * i), procs, now=t1 + 30 * i)
+            if i < 20:
+                self.assertEqual([x for x in d if x.action == "renice"], [], f"sample {i}")
+        self.assertEqual([x.action for x in d], ["renice"])
+
+    def test_short_gaps_are_not_wakes(self):
+        e = g.Engine(self.cfg)
+        e.step(sample(ts=1e6), [], now=1e6)
+        d = e.step(sample(ts=1e6 + 120), [], now=1e6 + 120)
+        self.assertEqual([x for x in d if x.cls == "wake"], [])
+
+
+class NotifyViaMenuTests(unittest.TestCase):
+    """Notifications go to the menu bar app when it is running, and fall back when it is not."""
+
+    def setUp(self):
+        self.tmp = g.Path(tempfile.mkdtemp(dir=SANDBOX))
+        self.saved = (g.LOG_DIR, g.EVENTS_PATH, g.menu_app_running, g.notify_via_osascript)
+        g.LOG_DIR, g.EVENTS_PATH = self.tmp, self.tmp / "events.jsonl"
+        self.shown = []
+        g.notify_via_osascript = lambda title, body: self.shown.append((title, body))
+
+    def tearDown(self):
+        g.LOG_DIR, g.EVENTS_PATH, g.menu_app_running, g.notify_via_osascript = self.saved
+
+    def test_handed_to_the_app_when_it_runs(self):
+        g.menu_app_running = lambda: True
+        g.notify("Guardian", "hello", {"notify": True})
+        files = list(g.notify_dir().glob("*.json"))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(json.loads(files[0].read_text())["body"], "hello")
+        self.assertEqual(self.shown, [])
+        self.assertEqual(g.notify_sweep(), 0, "fresh: the app still has time to show it")
+        rec = json.loads(files[0].read_text())
+        rec["ts"] -= 60
+        files[0].write_text(json.dumps(rec))
+        self.assertEqual(g.notify_sweep(), 1, "unshown after the grace period: shown the old way")
+        self.assertEqual(self.shown, [("Guardian", "hello")])
+        self.assertEqual(list(g.notify_dir().glob("*.json")), [])
+
+    def test_old_way_when_the_app_is_not_running(self):
+        g.menu_app_running = lambda: False
+        g.notify("Guardian", "hello", {"notify": True})
+        self.assertEqual(self.shown, [("Guardian", "hello")])
+        self.assertFalse(g.notify_dir().exists())
+
+    def test_very_old_leftovers_are_dropped_not_shown(self):
+        g.menu_app_running = lambda: True
+        g.notify("Guardian", "stale", {"notify": True})
+        f = next(g.notify_dir().glob("*.json"))
+        rec = json.loads(f.read_text())
+        rec["ts"] -= 7200
+        f.write_text(json.dumps(rec))
+        self.assertEqual(g.notify_sweep(), 0)
+        self.assertEqual(self.shown, [])
+        self.assertEqual(list(g.notify_dir().glob("*.json")), [])
+
+
+class UpdateTests(unittest.TestCase):
+    """update_check / update_pull against a throwaway origin repository."""
+
+    def setUp(self):
+        import subprocess
+        self.base = g.Path(tempfile.mkdtemp(dir=SANDBOX))
+        self.origin = self.base / "origin.git"
+        self.work = self.base / "work"
+        self.clone = self.base / "clone"
+        run = lambda *a, cwd=None: subprocess.run(list(a), cwd=str(cwd or self.base), capture_output=True, text=True, check=True)
+        run("git", "init", "-q", "--bare", "-b", "main", str(self.origin))
+        run("git", "clone", "-q", str(self.origin), str(self.work))
+        run("git", "-C", str(self.work), "config", "user.email", "t@t")
+        run("git", "-C", str(self.work), "config", "user.name", "t")
+        (self.work / "guardian.py").write_text("print(1)\n")
+        run("git", "-C", str(self.work), "add", "."), run("git", "-C", str(self.work), "commit", "-q", "-m", "one")
+        run("git", "-C", str(self.work), "push", "-q", "origin", "HEAD:main")
+        run("git", "clone", "-q", str(self.origin), str(self.clone))
+        run("git", "-C", str(self.clone), "config", "user.email", "t@t")
+        run("git", "-C", str(self.clone), "config", "user.name", "t")
+        self.run = run
+
+    def publish(self, text):
+        (self.work / "guardian.py").write_text(text)
+        self.run("git", "-C", str(self.work), "commit", "-q", "-am", "two")
+        self.run("git", "-C", str(self.work), "push", "-q", "origin", "HEAD:main")
+
+    def test_version_info_and_up_to_date(self):
+        v = g.version_info(self.clone)
+        self.assertEqual(v["version"], g.VERSION)
+        self.assertTrue(v["commit"])
+        self.assertFalse(v["dirty"])
+        chk = g.update_check(self.clone)
+        self.assertEqual((chk["behind"], chk["ahead"], chk["fetched"]), (0, 0, True))
+
+    def test_behind_then_fast_forward(self):
+        self.publish("print(2)\n")
+        chk = g.update_check(self.clone)
+        self.assertEqual(chk["behind"], 1)
+        before = g.version_info(self.clone)["commit"]
+        res = g.update_pull(self.clone)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["from"], before)
+        self.assertEqual((self.clone / "guardian.py").read_text(), "print(2)\n")
+        self.assertEqual(g.update_check(self.clone, fetch=False)["behind"], 0)
+
+    def test_local_edits_block_unless_forced(self):
+        self.publish("print(2)\n")
+        (self.clone / "guardian.py").write_text("print(1)  # mine\n")
+        g.update_check(self.clone)
+        res = g.update_pull(self.clone)
+        self.assertFalse(res["ok"])
+        self.assertIn("local edits", res["why"])
+        self.assertEqual((self.clone / "guardian.py").read_text(), "print(1)  # mine\n", "nothing touched")
+        res = g.update_pull(self.clone, force=True)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res.get("stashed", "").startswith("local-edits-"))
+        self.assertEqual((self.clone / "guardian.py").read_text(), "print(2)\n")
+        rc, out = g.git(["stash", "list"], self.clone)
+        self.assertIn("local-edits-", out, "the edits are kept, not lost")
+
+    def test_offline_check_degrades(self):
+        self.run("git", "-C", str(self.clone), "remote", "set-url", "origin", str(self.base / "gone"))
+        chk = g.update_check(self.clone, timeout=10)
+        self.assertFalse(chk["fetched"])
+        self.assertEqual(chk["behind"], 0, "answers from the last fetch")
+        self.assertTrue(chk["error"])
+
+
+class MenuModeTests(unittest.TestCase):
+    def test_menu_can_toggle_advanced(self):
+        self.assertEqual(g.MENU_SETTINGS["menu_advanced"][True], {"menu": {"advanced": True}})
+        cfg = g.load_config(g.Path("/nonexistent"))
+        self.assertFalse(cfg["menu"]["advanced"], "basic is the default")
+        self.assertIn("update", cfg)
+        self.assertEqual(cfg["diary"]["keep_months"], 6)
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

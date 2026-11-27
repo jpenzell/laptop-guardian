@@ -22,8 +22,9 @@ It does three things the usual "memory cleaner" apps don't:
    applied. After a bad day (three pressure episodes) it does this on its own and leaves a
    diagnosis file for you.
 
-**Status:** working prototype. Three parts, all tested; first real run on a Mac (8 GB
-M-series Air, macOS 27) on 2026-11-10, which found the fixes in the git log:
+**Status:** 1.0. Running on two Macs since 2026-11-10 (an 8 GB Apple silicon Air on
+macOS 27) and 2026-11-23 (an 8 GB Intel Mac on macOS 12.7). What the real Macs taught, and
+every change since, is in [CHANGELOG.md](CHANGELOG.md).
 
 | part | what | tests |
 |---|---|---|
@@ -33,10 +34,22 @@ M-series Air, macOS 27) on 2026-11-10, which found the fixes in the git log:
 | `archive.py` | old work folders move to an external drive: copy, read the copy back, compare, then remove | 20 tests, plus a real move of 5 GB to a USB drive |
 | `chrome-extension/` | tabs you are done with go to sleep; tabs untouched for days get parked as bookmarks | 64 logic checks that run on any Mac, plus 1 end-to-end run in real Chromium |
 
-The native menu bar app with a basic (dad) mode and an advanced mode is specified in
-[PLAN.md](PLAN.md), with the work order for building it on a Mac.
+The menu bar app opens in a Basic mode (what a non-technical owner needs) and has an
+Advanced mode behind one switch in its Settings. [PLAN.md](PLAN.md) holds the design and what
+a professional release still needs.
 
 ## Install (two minutes)
+
+One line, on a Mac:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jpenzell/laptop-guardian/main/install.sh | bash
+```
+
+It installs Apple's Command Line Tools if they are missing (then asks you to run it again),
+clones the repository to `~/laptop-guardian`, runs the tests, installs the helper and the menu
+bar shield, switches autopilot on and sends a test notification. Add `-s -- --no-autopilot`
+to only be told about problems. Or by hand:
 
 ```bash
 git clone https://github.com/jpenzell/laptop-guardian.git ~/laptop-guardian
@@ -91,6 +104,32 @@ autopilot: ON   mode=act   agent loaded: True   paused: False
   last self-tuning: never
   Last 24h: 1 pressure episodes, under pressure 4% of the time, 3 actions. Usual suspects: Google Chrome, agent:codex.
 ```
+
+## Keeping it up to date
+
+```bash
+python3 guardian.py update --check   # is a newer version published?
+python3 guardian.py update           # fetch it, run the tests on this Mac, rebuild the shield, restart the helper
+python3 guardian.py --version        # guardian 1.0.0 (abc1234, 2026-11-27)
+```
+
+The helper looks once a day (a quiet `git fetch`; nothing is pulled) and, when something is
+published, the shield shows "Update Guardian (N new changes)". That click does the same as
+`update`, except that the helper restarts itself rather than reinstalling the agent. If a
+test fails on your Mac after pulling, `update` goes back to the version you had and says so.
+Local edits in the repository folder stop an update; `update --force` sets them aside with
+`git stash` first. Running `update` from Terminal also rewrites the agent's launchd file, which
+is the fix after an Apple tools update moves Python.
+
+## Basic and advanced
+
+The shield opens in Basic mode: the headline, what needs a look, the three biggest users of
+memory, the one-click fixes (trim, refresh, close duplicate tabs, clear caches), pause, the
+report and the check-up, and settings for mode and notifications. Settings has one more
+line, "Show advanced settings and tools", which adds: refresh consent per app, automatic
+trimming, archive offers and the archive button, agent threads and their size, the
+fresh-thread hand-off, the AI diagnosis, and the log folder. The same switch is
+`menu.advanced` in the config.
 
 ## The shield in the menu bar
 
@@ -589,7 +628,9 @@ guardian.py refresh [APP]          quit, clean and reopen a bloated AI app while
 guardian.py archive                old work folders to an external drive (dry run); --yes, --list, --restore NAME
 guardian.py chrome                 tab census: how many tabs, how many duplicates
 guardian.py chrome --close-duplicates   close duplicate URLs (all stay in History)
-guardian.py doctor                 check install, permissions, swap ceiling, login items
+guardian.py doctor                 check install, permissions, swap ceiling, login items, whether a newer version is published
+guardian.py update [--check] [--force] [--no-tests]   fetch the newest version, test it, rebuild the shield, restart the helper
+guardian.py --version              the release and the commit it came from
 guardian.py install | uninstall    launchd agent
 guardian.py trim [--yes]           close an AI app's idle helper programs (dry run without --yes)
 guardian.py threads                agent threads in use and the size of their histories
@@ -605,10 +646,12 @@ guardian.py config [--set key=value ...] [--undo]
 |---|---|
 | `~/.config/guardian/config.json` | your overrides; every key you leave out falls back to the defaults in `guardian.py` |
 | `~/.config/guardian/suggested-config.json` | the last change `ask` proposed, until you apply it |
-| `~/Library/Logs/guardian/events.jsonl` | every decision with class, reason, result |
+| `~/Library/Logs/guardian/events.jsonl` | every decision with class, reason, result. Rolls over monthly to `events-YYYY-MM.jsonl` (early at 64 MB); six months are kept (`diary.keep_months`) |
 | `~/Library/Logs/guardian/samples.tsv` | one line about every 30 s (it rests 30 s after each look, so a slow or busy Mac spaces them further apart): level, free %, swap, compressor, load, disk, top 5 |
 | `~/Library/Logs/guardian/digest-YYYY-MM-DD.md` | daily report, written at 8 am (`digest_hour`) |
 | `~/Library/Logs/guardian/diagnosis-*.md` | what the AI said |
+| `~/Library/Logs/guardian/samples-YYYY-MM.tsv` | last months' samples, same rollover |
+| `~/Library/Logs/guardian/notify/` | notifications on their way to the menu bar app (shown by it, or by the helper 20 s later) |
 | `~/Library/Logs/guardian/state.json` | what the helper last saw, for the menu bar icon |
 | `~/.config/guardian/requests/` | clicks from the menu bar, picked up within a second |
 | `~/Applications/Guardian.app` | the menu bar app |
@@ -682,8 +725,13 @@ Chrome tab census.
   `chrome://discards` or the `chrome` subcommand for that.
 - It cannot free wired GPU memory or kernel leaks, and some slowness is not memory at all
   (thermal throttling is reported; a failing SSD or a Spotlight reindex is not).
-- Notifications come from `osascript`, which macOS lists under "Script Editor" in
-  System Settings > Notifications. Allow it once.
+- Notifications are shown by the menu bar app, under Guardian's own name, when it is
+  running and you have allowed it (macOS asks once). When it is not running, or has not shown
+  one within twenty seconds, the helper uses `osascript`, which macOS lists under "Script
+  Editor" in System Settings > Notifications. Allow both once.
+- After the Mac sleeps, the first sample notices the gap (more than three intervals without
+  a sample) and restarts every "since" clock and the swap and disk histories, so nothing is
+  reniced or alerted for time spent asleep. The gap is noted in the diary as a `wake` event.
 - `chrome` needs Automation permission for Google Chrome the first time (macOS prompts).
 - Policy tests run anywhere; the macOS sampling code paths (`sysctl`, `vm_stat`, `pmset`,
   launchd) were written against documented output formats and verified on Linux fallbacks
@@ -713,6 +761,21 @@ Chrome tab census.
 ```bash
 python3 guardian.py uninstall      # removes the launchd agent; logs and config stay
 ```
+
+## Giving it to someone else
+
+The menu bar app is signed ad hoc by default, which is fine on the Mac that built it. A fresh
+Mac will refuse an ad hoc app until it is right-clicked and opened once; for a clean first
+open, sign it with a Developer ID and notarize it. Both are two environment variables for
+the build, read by `menubar/build.sh`:
+
+```bash
+xcrun notarytool store-credentials guardian          # once: Apple ID, team, app-specific password
+GUARDIAN_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+GUARDIAN_NOTARY_PROFILE=guardian python3 guardian.py menu install
+```
+
+The helper itself is a Python script run by Apple's own Python and needs no signing.
 
 ## License
 

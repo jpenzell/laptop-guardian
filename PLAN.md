@@ -1,10 +1,11 @@
 # Guardian: from prototype to a product your dad could run
 
-Status as of 2026-11-10. What exists is a working, tested prototype in Python (the
-watchdog), a tested Chrome extension (tab sleep and park), and a disk layer. None of it has
-run on a Mac yet. This document is the plan for turning it into a native, zero-overhead
-Mac app with a basic and an advanced mode, and the work order for building it on a real
-Mac with Claude Code or Codex.
+Status as of 2026-11-27 (1.0.0). Built and running on two Macs: the Python helper in
+autopilot, the Swift menu bar app with Basic and Advanced modes, the Chrome extension, the
+disk and archive layers, `update`, monthly diary rollover, sleep/wake handling and
+notifications from the app. Sections 1 to 4 below are the design as written on 2026-11-10 and
+still describe the product; section 5 was the work order, done; section 6 is what remains
+for a release to strangers.
 
 ## 1. What the slowdown actually is (and what we are optimizing for)
 
@@ -136,22 +137,28 @@ Do these in order; each step is verifiable on its own.
 
 ## 6. What else a professional version needs
 
-- **A real-Mac baseline before any more code.** Everything above is designed from
-  documented behavior; the three-day diary from step 1 will change thresholds and may
-  change priorities (for example, if Codex sessions turn out to dominate memory, "Close
-  idle sessions" moves into Basic mode).
+Done since this list was written: the real-Mac baseline (two Macs, two weeks), digest
+wording, undo for config changes, recovery notes in the menu, Basic/Advanced, the update
+path, signing hooks in the build.
+
+Still open, in order of value:
+
+- **Ship signed.** `build.sh` signs and notarizes once a Developer ID exists (about $99 a year
+  from Apple). Without it a fresh Mac has to right-click-open the shield once. The helper
+  needs nothing.
 - **Chrome tab identity for renderers.** The app sees "a 3 GB renderer"; only the extension
-  can name the tab. A tiny native-messaging bridge between the two would let the app say
-  "the Figma tab is using 3 GB". Nice-to-have, not v1.
-- **Safari and Arc** profiles for the classifier if either is in use.
-- **An account-free, telemetry-free posture** stated in the UI. The diary never leaves
-  the machine unless you press "Ask Claude", and then it goes to the CLI you already use.
-- **Two-Mac view.** Both diaries carry the hostname; a later version can show the other
-  Mac's last digest via Dropbox (write-only mirror, consistent with decision 36).
-- **A weekly plain-English digest** ("This week Chrome was the problem 4 days out of 5;
-  closing duplicate tabs saved 2 GB a day") as the thing a non-technical user actually
-  reads. The prototype's `report` is the seed.
-- **Recovery path.** Everything guardian deletes is a rebuildable cache or an old log;
-  everything it closes is relaunchable; every parked tab is a bookmark. The UI should say
-  this in one line wherever an action is offered, and "Undo" should exist where it can
-  (reopen parked tabs, restart a closed dev server command).
+  can name the tab. A native-messaging bridge would let the shield say "the Figma tab is
+  using 3 GB".
+- **Split `guardian.py`.** One 5,500-line file works and is well tested, but it is what stops
+  another person from contributing. Plan: a `guardian/` package (sampling, classify, engine,
+  actions, diary, menu bridge, cli) with `guardian.py` kept as the entry point and façade so
+  the launchd plist, the tests (which patch names on the module) and the README commands all
+  keep working. Do it with a Mac at hand: the tests cover the logic, but the first real run
+  after a refactor of this size has to be watched.
+- **Safari and Arc** profiles for the classifier if either comes into use.
+- **Two-Mac view.** Both diaries carry the Mac's name; a later version can show the other
+  Mac's last digest via a write-only mirror.
+- **"Take turns."** Two heavy AI apps told to yield to each other rather than both being
+  trimmed; never designed in detail.
+- **Notification permission in `doctor`**, now that two paths exist (the app, then
+  osascript): say which one is allowed.

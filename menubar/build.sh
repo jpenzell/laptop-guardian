@@ -33,5 +33,23 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 rm -rf "$ICONSET"
-codesign --force --sign - "$APP" >/dev/null 2>&1
+# Signing. Ad hoc by default, which is fine on the Mac that built the app. To hand the app to
+# another Mac without Gatekeeper refusing it, sign with a Developer ID and notarize:
+#   GUARDIAN_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)"
+#   GUARDIAN_NOTARY_PROFILE=guardian     # made once with: xcrun notarytool store-credentials guardian
+# then `python3 guardian.py menu install` (which runs this script) signs, notarizes and staples.
+if [ -n "${GUARDIAN_SIGN_IDENTITY:-}" ]; then
+  codesign --force --options runtime --timestamp --sign "$GUARDIAN_SIGN_IDENTITY" "$APP"
+  if [ -n "${GUARDIAN_NOTARY_PROFILE:-}" ]; then
+    ZIP="$OUT/Guardian.zip"
+    ditto -c -k --keepParent "$APP" "$ZIP"
+    xcrun notarytool submit "$ZIP" --keychain-profile "$GUARDIAN_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$APP"
+    rm -f "$ZIP"
+  fi
+  codesign --verify --strict "$APP"
+  echo "signed as $GUARDIAN_SIGN_IDENTITY${GUARDIAN_NOTARY_PROFILE:+, notarized and stapled}"
+else
+  codesign --force --sign - "$APP" >/dev/null 2>&1
+fi
 echo "built $APP (for macOS $MIN and newer)"

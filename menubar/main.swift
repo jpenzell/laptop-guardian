@@ -12,6 +12,7 @@
 //   Guardian --icon FILE SIZE     the app icon at SIZE pixels
 
 import AppKit
+import UserNotifications
 
 // MARK: - Paths
 
@@ -82,6 +83,10 @@ struct GState {
     var lagLevel = "none"
     var swapInMBs: Double?
     var decompressMBs: Double?
+    var advanced = false            // Basic shows what a non-technical owner needs; Advanced shows everything
+    var updateBehind = 0            // how many published changes this Mac does not have yet
+    var updateRemote = ""
+    var version = ""
 
     var age: Double { Date().timeIntervalSince1970 - ts }
     var helperDown: Bool { age > 150 }
@@ -150,6 +155,10 @@ func loadState(_ url: URL) -> GState? {
         s.trim.append((app: t["app"] as? String ?? "?", n: Int(num(t["n"]) ?? 0), mb: num(t["mb"]) ?? 0))
     }
     s.chromeRunning = (d["chrome_running"] as? Bool) ?? false
+    s.advanced = (d["advanced"] as? Bool) ?? false
+    s.updateBehind = Int(num(d["update_behind"]) ?? 0)
+    s.updateRemote = d["update_remote"] as? String ?? ""
+    s.version = d["version"] as? String ?? ""
     if let st = d["settings"] as? [String: Any] {
         s.notify = (st["notify"] as? Bool) ?? true
         s.notifyLevel = st["notify_level"] as? String ?? "important"
@@ -439,6 +448,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var dialogChoiceIDs: [String] = []
     private var dialogButtons: [[String: Any]] = []
     private var dialogButtonViews: [NSButton] = []
+    private var notifyAllowed: Bool? = nil        // what macOS last said about showing notifications
 
     func applicationDidFinishLaunching(_ note: Notification) {
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -448,6 +458,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
         status.menu = menu
         item = status
+        askNotificationPermission()
         reload()
         let t = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.reload() }
         t.tolerance = 1.5
@@ -715,6 +726,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func reload() {
+        postNotifications()
         state = loadState(stateURL)
         if let s = state, !s.pagePath.isEmpty, s.pageTS > pageShownTS,
            Date().timeIntervalSince1970 - s.pageTS < 120 {
@@ -735,6 +747,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.attributedTitle = NSAttributedString(string: "")
         }
         button.toolTip = l.tip
+    }
+
+    // MARK: notifications
+    // The helper hands each notification over as a small file in ~/Library/Logs/guardian/notify/.
+    // Shown from here it carries Guardian's own name and icon instead of "Script Editor". A file
+    // this app does not take within twenty seconds (permission refused, app not running, an
+    // older build) is shown by the helper the old way, so nothing is lost either way.
+
+    func askNotificationPermission() {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] granted, _ in
+            DispatchQueue.main.async { self?.notifyAllowed = granted }
+        }
+    }
+
+    func postNotifications() {
+        guard Bundle.main.bundleIdentifier != nil, notifyAllowed == true else { return }
+        let dir = logsURL.appendingPathComponent("notify", isDirectory: true)
+        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return }
+        let center = UNUserNotificationCenter.current()
+        for name in names.sorted() where name.hasSuffix(".json") && !name.hasPrefix(".") {
+            let url = dir.appendingPathComponent(name)
+            guard let data = try? Data(contentsOf: url),
+                  let d = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                try? fm.removeItem(at: url)
+                continue
+            }
+            // taken first, so the helper's fallback cannot show the same thing twice
+            do { try fm.removeItem(at: url) } catch { continue }
+            let age = Date().timeIntervalSince1970 - (num(d["ts"]) ?? 0)
+            if age > 3600 { continue }
+            let content = UNMutableNotificationContent()
+            content.title = d["title"] as? String ?? "Guardian"
+            content.body = d["body"] as? String ?? ""
+            center.add(UNNotificationRequest(identifier: name, content: content, trigger: nil)) { _ in }
+        }
     }
 
     // MARK: requests
@@ -898,6 +946,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(infoItem(sentNote))
         }
 
+        // ---- a newer version is published (the helper only looks; nothing is pulled until this click)
+        if s.updateBehind > 0 {
+            let n = s.updateBehind
+            let row = ClosureItem("Update Guardian (\(n) new change\(n == 1 ? "" : "s"))\u{2026}") { [weak self] in
+                guard let me = self else { return }
+                if me.confirm("Update Guardian?",
+                              "Guardian fetches the newest version, runs its tests on this Mac, rebuilds this menu bar "
+                                  + "app and restarts its helper. It takes a minute or two and nothing you are doing "
+                                  + "is interrupted.", button: "Update") {
+                    me.send("update", note: "Updating Guardian (a minute or two)...")
+                }
+            }
+            row.image = symbol("arrow.down.circle.fill", .systemBlue)
+            menu.addItem(row)
+        }
+
         // ---- needs attention
         if !s.issues.isEmpty {
             menu.addItem(.separator())
@@ -927,7 +991,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // ---- memory
         menu.addItem(.separator())
         menu.addItem(sectionTitle("Using the most memory"))
-        for t in s.top.prefix(5) {
+        for t in s.top.prefix(s.advanced ? 5 : 3) {
             let names = ["agent:claude": "Claude Code", "agent:codex": "Codex (command line)"]
             var shown = names[t.key] ?? t.key.replacingOccurrences(of: "agent:", with: "")
             if shown.hasSuffix(" helpers (MCP servers)") {      // work an AI app started: scripts, tools, servers
@@ -935,7 +999,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             menu.addItem(infoItem(shown,
                                   String(format: "%.1f GB", t.gb)))
-            if t.vm > 0 {       // an app's virtual machine is easy to miss: it runs as a system service
+            if t.vm > 0, s.advanced {       // an app's virtual machine is easy to miss: it runs as a system service
                 menu.addItem(infoItem("    of which its virtual machine", String(format: "%.1f GB", t.vm)))
             }
         }
@@ -960,9 +1024,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(ClosureItem("Clear rebuildable caches") { [weak self] in
             self?.send("reclaim", note: "Clearing caches...")
         })
-        menu.addItem(ClosureItem("Move old work folders to a drive\u{2026}") { [weak self] in
-            self?.send("archive", note: "Measuring your work folders...")
-        })
+        if s.advanced {
+            menu.addItem(ClosureItem("Move old work folders to a drive\u{2026}") { [weak self] in
+                self?.send("archive", note: "Measuring your work folders...")
+            })
+        }
 
         // ---- pause
         menu.addItem(.separator())
@@ -1002,6 +1068,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         choice("Only when it is serious", s.notify && s.notifyLevel != "all", "notifications", "important")
         choice("Whenever memory is tight", s.notify && s.notifyLevel == "all", "notifications", "all")
         choice("Never", !s.notify, "notifications", "none")
+        if s.advanced {
         for (app, mode) in s.refreshModes.sorted(by: { $0.key < $1.key }) {
             sm.addItem(.separator())
             sm.addItem(sectionTitle("When \(app) grows"))
@@ -1015,19 +1082,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         choice("Only show the dot", !s.trimAuto, "trim_auto", false)
         sm.addItem(.separator())
         choice("Offer to move old work folders to a drive", s.archiveOffer, "archive_offer", !s.archiveOffer)
+        }
+        sm.addItem(.separator())
+        choice("Show advanced settings and tools", s.advanced, "menu_advanced", !s.advanced)
         settings.submenu = sm
         menu.addItem(settings)
 
         // ---- look
         menu.addItem(.separator())
+        menu.addItem(ClosureItem("Today's report") { [weak self] in self?.send("report", note: "Opening the report...") })
+        menu.addItem(ClosureItem("Run a check-up") { [weak self] in self?.send("doctor", note: "Running the check-up...") })
+        if s.advanced {
         menu.addItem(ClosureItem("Agent threads and their size") { [weak self] in
             self?.send("threads", note: "Opening the list of threads...")
         })
         menu.addItem(ClosureItem("Start a fresh thread from a long one\u{2026}") { [weak self] in
             self?.send("handoff", note: "Opening the steps for a fresh thread...")
         })
-        menu.addItem(ClosureItem("Today's report") { [weak self] in self?.send("report", note: "Opening the report...") })
-        menu.addItem(ClosureItem("Run a check-up") { [weak self] in self?.send("doctor", note: "Running the check-up...") })
         menu.addItem(ClosureItem("Ask the AI what is slowing this Mac\u{2026}") { [weak self] in
             guard let me = self else { return }
             if me.confirm("Ask the AI for a diagnosis?",
@@ -1037,7 +1108,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         })
         menu.addItem(ClosureItem("Open the log folder") { NSWorkspace.shared.open(logsURL) })
+        }
         menu.addItem(.separator())
+        let about = infoItem(s.version.isEmpty ? "Guardian" : "Guardian \(s.version)",
+                             s.advanced ? "advanced" : "basic")
+        menu.addItem(about)
         menu.addItem(ClosureItem("Quit the menu bar icon") { NSApp.terminate(nil) })
     }
 }
