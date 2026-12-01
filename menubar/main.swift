@@ -78,6 +78,7 @@ struct GState {
     var notify = true
     var notifyLevel = "important"
     var refreshModes: [String: String] = [:]
+    var refreshAuto = false         // every listed app refreshes by itself when idle and the owner is away
     var archiveOffer = true
     var trimAuto = false
     var lagLevel = "none"
@@ -163,6 +164,7 @@ func loadState(_ url: URL) -> GState? {
         s.notify = (st["notify"] as? Bool) ?? true
         s.notifyLevel = st["notify_level"] as? String ?? "important"
         s.refreshModes = st["refresh"] as? [String: String] ?? [:]
+        s.refreshAuto = (st["refresh_auto"] as? Bool) ?? false
         s.archiveOffer = (st["archive_offer"] as? Bool) ?? true
         s.trimAuto = (st["trim_auto"] as? Bool) ?? false
     }
@@ -1024,6 +1026,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(ClosureItem("Clear rebuildable caches") { [weak self] in
             self?.send("reclaim", note: "Clearing caches...")
         })
+        menu.addItem(ClosureItem("Free up disk space\u{2026}") { [weak self] in
+            self?.send("free_space", note: "Measuring the biggest things on the disk (about a minute)...")
+        })
         if s.advanced {
             menu.addItem(ClosureItem("Move old work folders to a drive\u{2026}") { [weak self] in
                 self?.send("archive", note: "Measuring your work folders...")
@@ -1063,6 +1068,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         choice("Fix safe things on its own (autopilot)", s.mode == "act", "mode", "act")
         choice("Only tell me", s.mode == "nudge", "mode", "nudge")
         choice("Just keep a diary", s.mode == "observe", "mode", "observe")
+        sm.addItem(.separator())
+        sm.addItem(sectionTitle("When Claude or ChatGPT has grown and sits idle"))
+        choice("Refresh it by itself while I am away", s.refreshAuto, "refresh_auto", true)
+        choice("Ask me first", !s.refreshAuto, "refresh_auto", false)
         sm.addItem(.separator())
         sm.addItem(sectionTitle("Notify me"))
         choice("Only when it is serious", s.notify && s.notifyLevel != "all", "notifications", "important")

@@ -23,6 +23,8 @@ elif command -v node >/dev/null; then run node chrome-extension/test_logic_jsc.j
 else echo "### (no jsc or node: extension logic tests skipped)"; fi
 run python3 guardian.py --version
 run python3 guardian.py update --check
+run python3 test_mcp.py
+run python3 guardian.py mcp status
 run python3 guardian.py doctor
 run python3 guardian.py status -n 20
 run python3 guardian.py watch --once --dry-run

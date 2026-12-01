@@ -142,13 +142,28 @@ DEFAULT_CONFIG = {
     # Disk: a ledger entry every N hours, an alert when free space falls fast, and clearing a
     # quit app's caches while the disk is tight.
     "disk": {"ledger_hours": 6, "alert_drop_gb": 3, "alert_window_minutes": 60,
-             "clear_caches_on_quit": True, "clear_on_quit_below_gb": 40},
+             "clear_caches_on_quit": True, "clear_on_quit_below_gb": 40,
+             # Below the floor, once a day while the owner is at the keyboard, the shield opens
+             # "Free up disk space": the biggest things that are theirs to decide, one click each.
+             "offer_free_space": True, "free_space_min_mb": 300, "free_space_sessions_days": 60},
     # Refresh when idle. Per app: "ask" (a dialog, default), "auto" (when its agent is idle and
     # you are away; act mode only) or "never". Only apps listed here are ever touched.
     "refresh": {
-        "apps": {"ChatGPT": "ask"},
-        "activity_paths": {"ChatGPT": [".codex/sessions"], "Codex": [".codex/sessions"]},
+        # ask: a dialog when the app has grown and its agent is idle. auto: done by itself when
+        # the agent is idle and the owner is away (act mode only). never: left alone.
+        "apps": {"ChatGPT": "ask", "Claude": "ask"},
+        # where each app's agent writes while it works; a quiet file means an idle agent
+        "activity_paths": {"ChatGPT": [".codex/sessions"], "Codex": [".codex/sessions"],
+                           "Claude": [".claude/projects", "Library/Application Support/Claude/local-agent-mode-sessions"]},
         "min_gb": 6,
+        # per-app floors. Claude's virtual machine (Cowork) alone held 2.8 GB for days on an
+        # 8 GB Mac, and only quitting the app gives it back, so Claude acts sooner.
+        "min_gb_apps": {"Claude": 4},
+        # An app whose virtual machine holds this much while its agent has been idle this long
+        # is worth refreshing even when memory is not tight right now: the machine sits there
+        # until the next crunch. (Claude 5.5 GB of which 2.8 GB its VM, 17 Nov, "no lever".)
+        "vm_idle_gb": 2,
+        "vm_idle_hours": 6,
         "agent_idle_minutes": 20,
         "user_idle_minutes": 3,
         "cooldown_hours": 6,
@@ -1669,17 +1684,30 @@ def last_slow_from_events(hours: float = 3) -> float:
                or [0.0])
 
 
-def refresh_due(mode: str, grp, sample: dict, cfg: dict, st: dict, now: float, last_slow: float = 0.0) -> str:
+def refresh_min_mb(rcfg: dict, app: str = "") -> int:
+    gb = (rcfg.get("min_gb_apps") or {}).get(app, rcfg["min_gb"])
+    return int(float(gb) * 1024)
+
+
+def vm_idle(rcfg: dict, grp, activity_age_s) -> bool:
+    """The app's virtual machine is big and its agent has been idle for hours."""
+    return bool(grp and grp.get("vm_mb", 0) >= float(rcfg.get("vm_idle_gb", 2)) * 1024
+                and activity_age_s is not None and activity_age_s >= float(rcfg.get("vm_idle_hours", 6)) * 3600)
+
+
+def refresh_due(mode: str, grp, sample: dict, cfg: dict, st: dict, now: float, last_slow: float = 0.0,
+                app: str = "", vm_is_idle: bool = False) -> str:
     """'' when a refresh is worth considering, otherwise the reason it is not."""
     rcfg = cfg["refresh"]
     if mode not in ("ask", "auto"):
         return "set to never"
     if grp is None:
         return "not running"
-    if grp["rss_mb"] < rcfg["min_gb"] * 1024:
-        return f"only {grp['rss_mb'] / 1024:.1f}GB (acts at {rcfg['min_gb']}GB)"
+    floor_mb = refresh_min_mb(rcfg, app or grp.get("key", ""))
+    if grp["rss_mb"] < floor_mb and not vm_is_idle:
+        return f"only {grp['rss_mb'] / 1024:.1f}GB (acts at {floor_mb / 1024:g}GB)"
     if rcfg["only_under_pressure"] and not under_pressure(sample, cfg) \
-            and not outgrown_after_slow(grp, sample, cfg, last_slow, now):
+            and not outgrown_after_slow(grp, sample, cfg, last_slow, now) and not vm_is_idle:
         return "no memory pressure"
     if now - st.get("last", 0) < rcfg["cooldown_hours"] * 3600:
         return f"refreshed {(now - st['last']) / 3600:.1f}h ago"
@@ -1784,9 +1812,11 @@ class MacAppOps:
 
 
 def _refresh_measure(ops, cfg: dict, app: str):
-    fam, main = app_family(ops.processes(cfg), app)
+    procs = ops.processes(cfg)
+    fam, main = app_family(procs, app)
+    vm_mb = round(sum(p.rss_mb for p in procs if getattr(p, "vm_of", None) == app))
     s = ops.sample()
-    return ({"app_mb": round(sum(p.rss_mb for p in fam)), "processes": len(fam),
+    return ({"app_mb": round(sum(p.rss_mb for p in fam)) + vm_mb, "vm_mb": vm_mb, "processes": len(fam),
              "swap_used_mb": s.get("swap_used_mb"), "free_pct": s.get("free_pct"),
              "pressure_level": s.get("pressure_level"), "disk_free_gb": s.get("disk_free_gb")}, fam, main)
 
@@ -1950,12 +1980,14 @@ def refresh_wait_ask(app: str, cfg: dict, st: dict, gb: float, age_s, in_front: 
 REFRESH_BUTTONS = ["Not now", "Always when idle", "Refresh now"]
 
 
-def refresh_ask(app: str, cfg: dict, st: dict, gb: float, age_s, ops=None) -> dict:
+def refresh_ask(app: str, cfg: dict, st: dict, gb: float, age_s, ops=None, vm_gb: float = 0.0) -> dict:
     """Ask the owner, then act on the answer. 'Always when idle' is remembered in the config."""
     ops = ops or MacAppOps()
     rcfg = cfg["refresh"]
     idle = f" and its agent has been idle for {int(age_s // 60)} minutes" if age_s is not None else ""
-    text = (f"{app} has grown to {gb:.1f} GB{idle}. Refresh it now? Guardian quits it cleanly, clears its "
+    vm = (f" ({vm_gb:.1f} GB of it is its virtual machine, which only a restart of {app} gives back)"
+          if vm_gb >= 0.5 else "")
+    text = (f"{app} has grown to {gb:.1f} GB{vm}{idle}. Refresh it now? Guardian quits it cleanly, clears its "
             f"caches and reopens it. Chats and threads are kept; open windows may need reopening.")
     log_event("refresh", app=app, phase="asked", gb=round(gb, 1))
     answer = ops.ask(text, REFRESH_BUTTONS, "Refresh now")
@@ -2015,26 +2047,34 @@ def refresh_tick(cfg: dict, snap: dict, state: dict, background, now: float, ops
         if cfg["mode"] == "observe" or now < st["next_check"]:
             continue
         grp = next((g for g in snap["groups"] if g["key"] == app), None)
-        if refresh_due(mode, grp, snap["sample"], cfg, st, now, last_slow):
+        ops = ops or MacAppOps()
+        age = None
+        idle_vm = False
+        if grp and grp.get("vm_mb", 0) >= float(rcfg.get("vm_idle_gb", 2)) * 1024:
+            age = ops.activity_age(app, cfg)
+            idle_vm = vm_idle(rcfg, grp, age)
+        if refresh_due(mode, grp, snap["sample"], cfg, st, now, last_slow, app=app, vm_is_idle=idle_vm):
             continue
         st["next_check"] = now + 120
-        ops = ops or MacAppOps()
         if mode == "auto" and cfg["mode"] != "act":
             mode = "ask"                      # acting unasked is for act mode only
-        age = ops.activity_age(app, cfg)
+        age = ops.activity_age(app, cfg) if age is None else age
         verdict, why = refresh_decide(mode, rcfg, age, ops.front_app() == app, ops.user_idle())
         if verdict == "wait":
             if why == TYPING:
                 st["next_check"] = now + 10       # a pause is short: look again at the next sample
             continue
         gb = grp["rss_mb"] / 1024
+        vm_gb = grp.get("vm_mb", 0) / 1024
+        if idle_vm:
+            log_event("refresh", app=app, phase="vm-idle", vm_gb=round(vm_gb, 1), idle_hours=round(age / 3600, 1))
 
-        def job(app=app, verdict=verdict, st=st, gb=gb, age=age, ops=ops):
+        def job(app=app, verdict=verdict, st=st, gb=gb, age=age, ops=ops, vm_gb=vm_gb):
             if dry_run:
                 refresh_app(app, cfg, ops, dry_run=True)
                 st["snooze_until"] = time.time() + 3600
             elif verdict == "ask":
-                refresh_ask(app, cfg, st, gb, age, ops)
+                refresh_ask(app, cfg, st, gb, age, ops, vm_gb=vm_gb)
             else:
                 rec = refresh_app(app, cfg, ops)
                 if rec.get("phase") == "done":
@@ -2091,7 +2131,7 @@ def refresh_cmd(cfg: dict, args):
         mode = (rcfg.get("apps") or {}).get(app, "never")
         grp = next((g for g in snap["groups"] if g["key"] == app), None)
         size = f"{grp['rss_mb'] / 1024:.1f}GB in {grp['n']} processes" if grp else "not running"
-        why = refresh_due(mode, grp, snap["sample"], cfg, state.get(app, {}), now, last_slow_from_events())
+        why = refresh_due(mode, grp, snap["sample"], cfg, state.get(app, {}), now, last_slow_from_events(), app=app)
         if refresh_waiting(state.get(app), now):
             st = state[app]
             why = (f"waiting for a quiet moment (you asked at {datetime.fromtimestamp(st['wanted']):%-I:%M %p}; "
@@ -2263,8 +2303,156 @@ def big_items(folders: list, top: int = 12) -> list:
     return sorted(out, reverse=True)[:top]
 
 
+# ---- Free up disk space: the review tier, made clickable -------------------------------------
+# The disk census measures Downloads, old Codex threads and work folders but never touches
+# them: they are the owner's. On the first real Mac that left 19 GB free against a 20 GB floor
+# for weeks, with 9 GB of Downloads and 9.6 GB of old threads measured every six hours. This
+# dialog lists the biggest of them; a folder moves to the drive as a checked, restorable
+# archive on one click, a file is shown in Finder.
+
+def free_space_candidates(cfg: dict, plan: dict, big: list, sessions: dict = None, home: Path = None) -> list:
+    """What could go, biggest first, at most twelve. `plan` is archive_plan(cfg) (work folders),
+    `big` is big_items(...) and `sessions` an archive_plan over old Codex thread months."""
+    home = home or HOME
+    min_mb = (cfg.get("disk") or {}).get("free_space_min_mb", 300)
+    out, seen = [], set()
+    for c in (plan or {}).get("move") or []:
+        seen.add(c["path"])
+        out.append({"id": f"work:{c['name']}", "kind": "folder", "root": c["root"], "name": c["name"], "path": c["path"],
+                    "mb": c["mb"], "days": (plan or {}).get("days", 30),
+                    "label": f"{c['name']}: {c['mb'] / 1024:.1f} GB work folder, unused {c['age_days']} days"})
+    for c in (sessions or {}).get("move") or []:
+        seen.add(c["path"])
+        month = Path(c["root"]).name + "-" + c["name"]
+        out.append({"id": f"codex:{c['path']}", "kind": "folder", "root": c["root"], "name": c["name"], "path": c["path"],
+                    "mb": c["mb"], "days": (sessions or {}).get("days", 60),
+                    "label": f"Codex threads from {month}: {c['mb'] / 1024:.1f} GB, last used {c['age_days']} days ago"})
+    for mb, when, path in big or []:
+        if path in seen or mb < min_mb:
+            continue
+        seen.add(path)
+        short = path.replace(str(home), "~")
+        p = Path(path)
+        if p.is_dir() and not p.is_symlink():
+            out.append({"id": f"big:{path}", "kind": "folder", "root": str(p.parent), "name": p.name, "path": path,
+                        "mb": mb, "days": 0, "label": f"{short}: {mb / 1024:.1f} GB folder, last changed {when}"})
+        else:
+            out.append({"id": f"file:{path}", "kind": "file", "path": path, "mb": mb,
+                        "label": f"{short}: {mb / 1024:.1f} GB file, last changed {when}"})
+    out = [c for c in out if c["mb"] >= min_mb]
+    return sorted(out, key=lambda c: -c["mb"])[:12]
+
+
+def free_space_dialog(cands: list, free_gb, floor_gb, volume) -> dict:
+    """The dialog the menu bar app draws. Pick one item; the buttons act on it."""
+    folders = [c for c in cands if c["kind"] == "folder"]
+    where = volume["name"] if volume else None
+    if not cands:
+        intro = (f"{free_gb:.0f} GB free; Guardian's floor is {floor_gb} GB. Nothing big enough to be worth moving "
+                 "was found in Downloads, Documents, Desktop, your work folders or old Codex threads.")
+    else:
+        intro = (f"{free_gb:.0f} GB free; Guardian's floor is {floor_gb} GB. Free disk is also the room swap can grow "
+                 "into. These are the biggest things that are yours to decide. "
+                 + (f"A folder moves to {where} as a checked archive and can be brought back with one command. "
+                    if where else "Plug in an external drive to move folders; ")
+                 + "A file is shown in Finder for you to decide about.")
+    buttons = [{"label": "Close", "do": "close"}]
+    if cands:
+        buttons.append({"label": "Show it in Finder", "do": "send", "action": "free_space_reveal"})
+    if where and folders:
+        buttons.append({"label": f"Move it to {where}", "do": "send", "action": "free_space_move", "primary": True,
+                        "working": "Copying to the drive and checking the copy (this can take a while)..."})
+        if len(folders) > 1:
+            total = sum(c["mb"] for c in folders) / 1024
+            buttons.append({"label": f"Move all {len(folders)} folders ({total:.1f} GB)", "do": "send",
+                            "action": "free_space_move", "args": {"all": True},
+                            "working": "Copying each folder to the drive and checking it..."})
+    return {"heading": "Free up disk space", "intro": intro,
+            "choices": {"label": "Biggest items", "items": [{"id": c["id"], "label": c["label"]} for c in cands]},
+            "footer": ("Nothing is deleted. A moved folder exists on the drive as one .tar with a recorded checksum; "
+                       "`guardian.py archive --restore NAME` brings it back. Caches and old logs are cleared by Guardian "
+                       "on its own and are not listed here."),
+            "buttons": buttons}
+
+
+def free_space_build(cfg: dict, menu: dict, show: bool = True) -> dict:
+    """Measure (a minute: the work folders and the biggest items), write the dialog, remember the
+    list for the clicks that follow."""
+    import archive
+    plan = archive_plan(cfg)
+    years = sorted(p for p in (HOME / ".codex/sessions").glob("[0-9][0-9][0-9][0-9]") if p.is_dir()) \
+        if (HOME / ".codex/sessions").is_dir() else []
+    sessions = archive_plan(cfg, days=(cfg.get("disk") or {}).get("free_space_sessions_days", 60),
+                            roots=[str(y) for y in years]) if years else None
+    big = big_items([HOME / "Downloads", HOME / "Documents", HOME / "Desktop"], 20)
+    cands = free_space_candidates(cfg, plan, big, sessions)
+    vols = archive.volumes()
+    volume = (plan.get("volume") or (max(vols, key=lambda v: v["free_mb"]) if vols else None))
+    free = sample_system().get("disk_free_gb") or 0
+    menu["free_space"] = {"ts": time.time(), "cands": cands, "volume": volume}
+    spec = free_space_dialog(cands, free, cfg["disk_floor_gb"], volume)
+    if show:
+        show_dialog("free-space.json", spec, "Free up disk space")
+    log_event("free_space", phase="shown" if show else "listed", items=len(cands),
+              mb=sum(c["mb"] for c in cands), volume=(volume or {}).get("name"))
+    return spec
+
+
+def free_space_move(cfg: dict, menu: dict, picked: str, everything: bool = False) -> dict:
+    """Archive the picked folder (or every listed folder) with the same checked copy-then-remove
+    the archive feature uses. Files are never moved from here."""
+    fs = menu.get("free_space") or {}
+    cands = fs.get("cands") or []
+    chosen = [c for c in cands if c["kind"] == "folder" and (everything or c["id"] == picked)]
+    volume = fs.get("volume")
+    if not chosen or not volume:
+        return {"text": "Open \"Free up disk space\" again and pick a folder." if not chosen else
+                "No external drive is connected.", "moved": [], "ok": False}
+    moved, kept = [], []
+    for c in chosen:
+        plan = archive_plan(cfg, days=c["days"], only=[c["name"]], roots=[c["root"]], to=volume["name"])
+        if not plan["move"] or plan["volume"] is None:
+            kept.append((c["name"], plan.get("why") or "it changed since the list was made"))
+            continue
+        res = archive_run(cfg, plan, announce=False)
+        moved += res["moved"]
+        kept += [(r["name"], r["why"]) for r in res["kept"]]
+    mb = sum(r["mb"] for r in moved)
+    free = sample_system().get("disk_free_gb")
+    text = (f"Moved {len(moved)} folder{'s' if len(moved) != 1 else ''} ({mb / 1024:.1f} GB) to {volume['name']}, each "
+            f"copy checked; {free} GB free now." if moved else "Nothing was moved.")
+    if kept:
+        text += " Stayed: " + "; ".join(f"{n} ({w})" for n, w in kept[:3]) + "."
+    log_event("free_space", phase="moved", moved=len(moved), mb=mb, kept=kept[:5], volume=volume["name"])
+    return {"text": text, "moved": moved, "ok": bool(moved)}
+
+
+def second_copy_dialog(homes: dict, vols: list) -> dict:
+    """Pick the drive for the second copy; one click copies and checks."""
+    others = [v for v in vols if v["name"] != homes.get("drive")]
+    n, gb = len(homes.get("single") or []), (homes.get("mb") or 0) / 1024
+    return {"heading": "A second copy of your archives",
+            "intro": (f"{n} archived folder{'s' if n != 1 else ''} ({gb:.1f} GB) exist only on {homes.get('drive')}. "
+                      "One drive is not a backup. Pick where the second copy goes; Guardian copies each archive and "
+                      "checks it against the checksum recorded when it was written."),
+            "choices": {"label": "Copy to", "items": [{"id": v["path"], "label": f"{v['name']} ({v['free_mb'] / 1024:.0f} GB free)"}
+                                                      for v in others]},
+            "footer": ("Both drives must stay connected until it finishes. A folder you keep backups in works too: "
+                       "guardian.py archive --second-copy --to /path/to/folder"),
+            "buttons": [{"label": "Close", "do": "close"},
+                        {"label": "Copy and check", "do": "send", "action": "second_copy", "primary": True,
+                         "working": "Copying each archive and checking it..."}]}
+
+
 def disk_cmd(cfg: dict, args):
     import scratch
+    if getattr(args, "free", False):
+        spec = free_space_build(cfg, {}, show=False)
+        print(spec["intro"])
+        for item in spec["choices"]["items"]:
+            print("  " + item["label"])
+        print("From the shield: Fix it now > Free up disk space. By hand: guardian.py archive --root FOLDER --only NAME --yes")
+        return
     if args.big is not None or args.inside:
         folders = [Path(args.inside).expanduser()] if args.inside else \
             [HOME / "Downloads", HOME / "Documents", HOME / "Desktop"]
@@ -3745,8 +3933,9 @@ def build_issues(cfg: dict, snap: dict, menu: dict) -> list:
     disk = s.get("disk_free_gb")
     if disk is not None and disk < cfg["disk_floor_gb"]:
         out.append({"id": "disk-low", "severity": "warn", "title": f"Only {disk:.0f} GB of disk is free",
-                    "detail": "Free disk is also the room swap can grow into. Clearing rebuildable caches is safe.",
-                    "action": {"id": "reclaim", "label": "Clear caches now", "args": {}}})
+                    "detail": "Free disk is also the room swap can grow into. Guardian clears caches on its own; the "
+                              "biggest things that are yours to decide are one click each.",
+                    "action": {"id": "free_space", "label": "Free up disk space", "args": {}}})
     access = menu.get("access") or {}
     if access.get("blocked"):
         out.append({"id": "access", "severity": "warn",
@@ -3832,6 +4021,8 @@ def build_state(cfg: dict, snap: dict, menu: dict) -> dict:
         "settings": {"mode": cfg["mode"], "notify": bool(cfg.get("notify", True)),
                      "notify_level": cfg.get("notify_level", "important"),
                      "refresh": dict(rcfg.get("apps") or {}),
+                     "refresh_auto": bool(rcfg.get("apps")) and all(m == "auto" for m in (rcfg.get("apps") or {}).values()
+                                                                   if m != "never"),
                      "archive_offer": bool((cfg.get("archive") or {}).get("offer")),
                      "trim_auto": bool((cfg.get("trim") or {}).get("auto"))},
     }
@@ -3907,6 +4098,10 @@ MENU_SETTINGS = {
     "archive_offer": {True: {"archive": {"offer": True}}, False: {"archive": {"offer": False}}},
     "trim_auto": {True: {"trim": {"auto": True}}, False: {"trim": {"auto": False}}},
     "menu_advanced": {True: {"menu": {"advanced": True}}, False: {"menu": {"advanced": False}}},
+    # Basic mode's one switch for refreshes: every listed app by itself when idle and the owner is
+    # away, or every listed app asks first. An app set to "never" stays never.
+    "refresh_auto": {True: {"refresh": {"apps": {"ChatGPT": "auto", "Claude": "auto"}}},
+                     False: {"refresh": {"apps": {"ChatGPT": "ask", "Claude": "ask"}}}},
 }
 
 
@@ -4008,19 +4203,48 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
         menu["trim"] = []
         say(f"Closed {rec['closed']} idle {app} helpers, about {rec['mb'] / 1024:.1f} GB. {app} itself was not touched."
             if rec["closed"] else f"No {app} helper has been idle long enough to trim.")
+    elif action == "free_space":
+        later(lambda: (free_space_build(cfg, menu), say("Opened \"Free up disk space\".")),
+              "Measuring the biggest things on the disk (about a minute)...")
+    elif action == "free_space_move":
+        picked, everything = req.get("thread"), bool(req.get("all"))
+
+        def job():
+            res = free_space_move(cfg, menu, picked, everything)
+            say(res["text"], ok=res["ok"])
+            if res["moved"]:
+                notify("Guardian", res["text"], cfg)
+        later(job, "Copying to the drive and checking the copy...")
+    elif action == "free_space_reveal":
+        picked = req.get("thread")
+        c = next((c for c in (menu.get("free_space") or {}).get("cands", []) if c["id"] == picked), None)
+        if c and Path(c["path"]).exists():
+            subprocess.run(["open", "-R", c["path"]], capture_output=True, timeout=20)
+            say(f"Shown in Finder: {Path(c['path']).name}")
+        else:
+            say("Open \"Free up disk space\" again and pick an item.", ok=False)
     elif action == "second_copy":
+        import archive
         homes = archive_homes(cfg)
         menu["homes"] = homes
-        to = req.get("to")
+        to = req.get("to") or req.get("thread")      # the dialog's picker hands the drive over as "thread"
+        vols = archive.volumes()
+        others = [v for v in vols if v["name"] != homes.get("drive")]
         if not homes["single"]:
             say("Every archived folder already has a second copy.")
-        elif not to or not homes["reachable"] or not homes["other"] or to != homes["other"]["path"]:
+        elif not homes["reachable"]:
+            say(f"Connect {homes['drive']} as well: the archives have to be read from it.", ok=False)
+        elif not to and others:
+            show_dialog("second-copy.json", second_copy_dialog(homes, vols), "A second copy of your archives")
+            say("Pick the drive for the second copy.")
+        elif not to or to not in {v["path"] for v in others}:
             _show_text("second-copy.txt", SECOND_COPY_HELP.format(script=Path(__file__).resolve()),
                        "A second copy of your archives")
-            say("Opened the steps for a second copy." if homes["reachable"] else
-                f"Connect {homes['drive']} as well: the archives have to be read from it.", ok=bool(homes["reachable"]))
+            say("No second drive is connected; opened the other ways to make a copy.", ok=False)
         else:
-            def job():
+            picked = next(v for v in others if v["path"] == to)
+            homes = dict(homes, other=picked)
+            def job(homes=homes, to=to):
                 res = second_copy_run(cfg, homes, to, out=lambda _t: None)
                 menu["homes"] = archive_homes(cfg)
                 say(res["text"], ok=bool(res["done"]) and not res["failed"])
@@ -4460,10 +4684,12 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
     menu["last_slow"] = last_slow_from_events()
     told_threads = {e.get("thread") for e in read_events(7 * 24) if e.get("kind") == "coach"}
 
-    def idle():
-        """Wait out the interval, waking once a second for clicks from the menu bar."""
+    def idle(cycle_start: float = None):
+        """Wait until the next beat (one interval after the cycle STARTED, not after it ended, so a
+        slow pass does not push every later sample out: OldBoy's samples landed 32-45 s apart),
+        waking once a second for clicks from the menu bar."""
         nonlocal cfg, cfg_mtime
-        deadline = time.time() + cfg["interval_seconds"]
+        deadline = max((cycle_start or time.time()) + cfg["interval_seconds"], time.time() + 1.0)
         while True:
             try:
                 notify_sweep()
@@ -4507,6 +4733,7 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
             # ---- the lid was closed (or the helper was stopped): histories that read time as
             # a steady 30 s beat would otherwise see a cliff and raise false alarms
             gap = time.time() - last_cycle
+            cycle_start = time.time()
             if gap > max(300.0, 3.0 * cfg["interval_seconds"]):
                 log_event("wake", gap_s=int(gap))
                 swap_hist.clear()
@@ -4548,7 +4775,7 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                     break
                 menu["snap"] = snapshot(cfg)             # the icon still shows what is going on
                 write_state(build_state(cfg, menu["snap"], menu))
-                idle()
+                idle(cycle_start)
                 continue
             snap = snapshot(cfg)
             snap["sample"]["blame"] = fault_blame(fault_prev, snap["procs"], time.time() - fault_ts)
@@ -4597,6 +4824,13 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                 if guard is None:
                     import scratch
                     guard = scratch.guard_apps()
+                if free_gb is not None and free_gb < cfg["disk_floor_gb"] and dcfg.get("offer_free_space", True) \
+                        and cfg["mode"] != "observe" and not snap["quiet"] and not dry_run \
+                        and t_now - menu.get("free_space_offered", 0.0) > 86400 and not background.busy():
+                    present = MacAppOps().user_idle() if IS_MAC else None
+                    if present is not None and present < 600:
+                        menu["free_space_offered"] = t_now
+                        background.submit("free-space", lambda: free_space_build(cfg, menu))
                 for app in quit_tracker(quit_state, running_apps(snap["procs"]), guard):
                     tight = free_gb is not None and free_gb < dcfg["clear_on_quit_below_gb"]
                     if not (cfg["mode"] == "act" and cfg["scratch"]["auto_reclaim_in_act_mode"]
@@ -4611,7 +4845,8 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
             # worker (the CLI can take minutes); a failure does not use up the day's run.
             if engine.episodes_today >= cfg["ai"]["auto_after_episodes"] and \
                     ai["runs"] < cfg["ai"]["max_runs_per_day"] and engine.episode is None and \
-                    time.time() >= ai["retry_after"] and not background.busy():
+                    time.time() >= ai["retry_after"] and not background.busy() and \
+                    not diagnosis_writer_missing(cfg, ai, today):
                 def ask_job(cfg=cfg, episodes=engine.episodes_today, today=today):
                     outcome = {}
                     ask(cfg, hours=24, quiet=True, outcome=outcome)
@@ -4699,7 +4934,7 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
             write_state(build_state(cfg, snap, menu))
         except Exception as e:
             log_event("error", error=repr(e))
-        idle()
+        idle(locals().get("cycle_start"))
 
 
 # --------------------------------------------------------------------------
@@ -4860,6 +5095,19 @@ Keep the whole answer under 400 words. No preamble.
 ### Last {hours} hours
 {report}
 """
+
+
+def diagnosis_writer_missing(cfg: dict, ai: dict, today) -> bool:
+    """True when no AI on this Mac can write the daily diagnosis (no claude or codex command, no
+    Codex engine inside the ChatGPT app). Noted in the diary once a day instead of a failed
+    attempt and a notification every day (OldBoy, 23 Nov: none of the three)."""
+    if find_ai_command(cfg)[1] or note_writers(cfg):
+        return False
+    if ai.get("no_writer_day") != today:
+        ai["no_writer_day"] = today
+        log_event("ask", result="skipped", reason="no AI on this Mac can write it (claude or codex command, "
+                                                   "or the ChatGPT app)")
+    return True
 
 
 def find_ai_command(cfg: dict):
@@ -5247,6 +5495,157 @@ def update_apply(cfg: dict, script: Path, force: bool = False, tests: bool = Tru
             rec["restarted"] = "kickstart"
             sh(["launchctl", "kickstart", "-k", f"{launchctl_domain()}/{LABEL}"])
     return rec
+
+
+# --------------------------------------------------------------------------
+# MCP: Guardian as a tool server for Claude Desktop, Claude Code and the Codex CLI
+# --------------------------------------------------------------------------
+
+CLAUDE_DESKTOP_CONFIG = HOME / "Library/Application Support/Claude/claude_desktop_config.json"
+CODEX_CONFIG = HOME / ".codex/config.toml"
+MCP_NAME = "guardian"
+
+
+def mcp_entry(script: Path, python: str = None) -> dict:
+    server = script.resolve().parent / "guardian_mcp.py"
+    return {"command": python or pick_python(), "args": [str(server)]}
+
+
+def mcp_merge_json(text: str, entry: dict) -> str:
+    """Claude Desktop's config with the guardian server added or replaced; everything else kept."""
+    try:
+        data = json.loads(text) if text.strip() else {}
+    except ValueError:
+        raise ValueError("the existing config is not valid JSON; fix it by hand first")
+    if not isinstance(data, dict):
+        raise ValueError("the existing config is not an object")
+    servers = data.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("mcpServers is not an object")
+    servers[MCP_NAME] = entry
+    return json.dumps(data, indent=2) + "\n"
+
+
+def mcp_merge_toml(text: str, entry: dict) -> str:
+    """Codex's config.toml with an [mcp_servers.guardian] table added or replaced. Only that table
+    is touched; the file is otherwise copied line for line."""
+    lines = text.splitlines()
+    out, skipping = [], False
+    for line in lines:
+        bare = line.strip()
+        if bare.startswith("["):
+            skipping = bare in (f"[mcp_servers.{MCP_NAME}]", f'[mcp_servers."{MCP_NAME}"]')
+        if not skipping:
+            out.append(line)
+    while out and not out[-1].strip():
+        out.pop()
+    block = [f"[mcp_servers.{MCP_NAME}]", f'command = "{entry["command"]}"',
+             "args = [" + ", ".join(json.dumps(a) for a in entry["args"]) + "]"]
+    return "\n".join(out + ([""] if out else []) + block) + "\n"
+
+
+def mcp_status(script: Path) -> dict:
+    server = str(script.resolve().parent / "guardian_mcp.py")
+    out = {"server": server, "clients": {}}
+    try:
+        data = json.loads(CLAUDE_DESKTOP_CONFIG.read_text())
+        ent = (data.get("mcpServers") or {}).get(MCP_NAME)
+        out["clients"]["claude-desktop"] = "configured" if ent and server in " ".join(ent.get("args", [])) else \
+            ("configured for another path" if ent else "not configured")
+    except (OSError, ValueError):
+        out["clients"]["claude-desktop"] = "not configured" if not CLAUDE_DESKTOP_CONFIG.exists() else "config unreadable"
+    try:
+        t = CODEX_CONFIG.read_text()
+        out["clients"]["codex"] = "configured" if f"[mcp_servers.{MCP_NAME}]" in t and server in t else \
+            ("configured for another path" if f"[mcp_servers.{MCP_NAME}]" in t else "not configured")
+    except OSError:
+        out["clients"]["codex"] = "not configured"
+    name, exe = find_ai_command({"ai": {"command": "claude"}})
+    if exe and name == "claude":
+        rc, listing = -1, ""
+        try:
+            r = subprocess.run([exe, "mcp", "list"], capture_output=True, text=True, timeout=30)
+            rc, listing = r.returncode, r.stdout + r.stderr
+        except Exception:
+            pass
+        out["clients"]["claude-code"] = "configured" if rc == 0 and MCP_NAME in listing else \
+            ("not configured" if rc == 0 else "claude found, could not list")
+    else:
+        out["clients"]["claude-code"] = "claude command not found"
+    return out
+
+
+def mcp_cmd(args, script: Path):
+    entry = mcp_entry(script)
+    clients = ["claude-desktop", "claude-code", "codex"] if args.client == "all" else [args.client]
+    if args.state == "status":
+        st = mcp_status(script)
+        print(f"server: {st['server']}")
+        for c, v in st["clients"].items():
+            print(f"  {c:15} {v}")
+        print("Try it: echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}' | "
+              f"{entry['command']} {entry['args'][0]}")
+        return
+    if args.state == "uninstall":
+        for c in clients:
+            if c == "claude-desktop" and CLAUDE_DESKTOP_CONFIG.exists():
+                try:
+                    data = json.loads(CLAUDE_DESKTOP_CONFIG.read_text())
+                    if (data.get("mcpServers") or {}).pop(MCP_NAME, None) is not None and not args.dry_run:
+                        CLAUDE_DESKTOP_CONFIG.write_text(json.dumps(data, indent=2) + "\n")
+                    print(f"claude-desktop: removed from {CLAUDE_DESKTOP_CONFIG}")
+                except (OSError, ValueError) as e:
+                    print(f"claude-desktop: could not edit {CLAUDE_DESKTOP_CONFIG}: {e}")
+            elif c == "codex" and CODEX_CONFIG.exists():
+                text = CODEX_CONFIG.read_text()
+                new = mcp_merge_toml(text, entry)
+                new = new.replace("\n".join([f"[mcp_servers.{MCP_NAME}]", f'command = "{entry["command"]}"',
+                                             "args = [" + ", ".join(json.dumps(a) for a in entry["args"]) + "]"]) + "\n", "")
+                if not args.dry_run:
+                    CODEX_CONFIG.write_text(new)
+                print(f"codex: removed from {CODEX_CONFIG}")
+            elif c == "claude-code":
+                name, exe = find_ai_command({"ai": {"command": "claude"}})
+                if exe and not args.dry_run:
+                    subprocess.run([exe, "mcp", "remove", "-s", "user", MCP_NAME], capture_output=True, text=True, timeout=30)
+                print(f"claude-code: {'removed' if exe else 'claude command not found; nothing to do'}")
+        return
+    # install
+    for c in clients:
+        if c == "claude-desktop":
+            try:
+                text = CLAUDE_DESKTOP_CONFIG.read_text() if CLAUDE_DESKTOP_CONFIG.exists() else ""
+                new = mcp_merge_json(text, entry)
+            except ValueError as e:
+                print(f"claude-desktop: {e}")
+                continue
+            if args.dry_run:
+                print(f"claude-desktop: would write {CLAUDE_DESKTOP_CONFIG}:\n{new}")
+            else:
+                CLAUDE_DESKTOP_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+                CLAUDE_DESKTOP_CONFIG.write_text(new)
+                print(f"claude-desktop: added \"{MCP_NAME}\" to {CLAUDE_DESKTOP_CONFIG} (quit and reopen Claude to load it)")
+        elif c == "codex":
+            text = CODEX_CONFIG.read_text() if CODEX_CONFIG.exists() else ""
+            new = mcp_merge_toml(text, entry)
+            if args.dry_run:
+                print(f"codex: would write {CODEX_CONFIG} ending with:\n" + "\n".join(new.splitlines()[-3:]))
+            else:
+                CODEX_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+                CODEX_CONFIG.write_text(new)
+                print(f"codex: added [mcp_servers.{MCP_NAME}] to {CODEX_CONFIG}")
+        elif c == "claude-code":
+            name, exe = find_ai_command({"ai": {"command": "claude"}})
+            cmd = [exe or "claude", "mcp", "add", "--scope", "user", MCP_NAME, "--", entry["command"]] + entry["args"]
+            if not exe or args.dry_run:
+                print(("claude-code: would run: " if exe else "claude-code: `claude` not found; when it is, run: ")
+                      + " ".join(cmd))
+                continue
+            subprocess.run([exe, "mcp", "remove", "-s", "user", MCP_NAME], capture_output=True, text=True, timeout=30)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            print("claude-code: " + ("added" if r.returncode == 0 else f"failed: {(r.stdout + r.stderr).strip()[:300]}"))
+    if not args.dry_run:
+        log_event("mcp", action="install", clients=clients)
 
 
 def update_cmd(cfg: dict, args, script: Path):
@@ -5648,6 +6047,7 @@ def main(argv=None):
     p.add_argument("--big", nargs="?", type=int, const=15, default=None, metavar="N",
                    help="list the N biggest items in Downloads, Documents and Desktop")
     p.add_argument("--in", dest="inside", metavar="FOLDER", help="with --big: look inside this folder instead")
+    p.add_argument("--free", action="store_true", help="what the shield's \"Free up disk space\" would list")
     p = sub.add_parser("archive", help="move work folders unused for a month to an external drive (no flags: dry run)")
     p.add_argument("--yes", action="store_true", help="copy, check each copy, then remove the folders here")
     p.add_argument("--older-than", type=int, metavar="DAYS", help="unused for at least this many days (default 30)")
@@ -5664,6 +6064,10 @@ def main(argv=None):
     p.add_argument("--check", action="store_true", help="read every reachable copy and compare it with its recorded checksum")
     p.add_argument("--announce", action="store_true", help=argparse.SUPPRESS)
     sub.add_parser("doctor", help="check the install")
+    p = sub.add_parser("mcp", help="install | uninstall | status: Guardian as an MCP tool server for Claude Desktop, Claude Code and Codex")
+    p.add_argument("state", nargs="?", choices=["install", "uninstall", "status"], default="status")
+    p.add_argument("--client", choices=["all", "claude-desktop", "claude-code", "codex"], default="all")
+    p.add_argument("--dry-run", action="store_true", help="show what would be written")
     p = sub.add_parser("update", help="fetch the newest version, test it, and restart the helper and the menu bar app")
     p.add_argument("--check", action="store_true", help="only say whether a newer version exists")
     p.add_argument("--force", action="store_true", help="set local edits aside (git stash) first")
@@ -5724,6 +6128,8 @@ def main(argv=None):
         doctor(cfg, script)
     elif args.cmd == "update":
         update_cmd(cfg, args, script)
+    elif args.cmd == "mcp":
+        mcp_cmd(args, script)
     elif args.cmd == "install":
         install(cfg, script)
     elif args.cmd == "uninstall":

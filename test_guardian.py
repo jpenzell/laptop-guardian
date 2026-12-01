@@ -34,7 +34,9 @@ SANDBOXED.update(
     CONFIG_PATH=SANDBOXED["CONFIG_DIR"] / "config.json", PAUSE_PATH=SANDBOXED["CONFIG_DIR"] / "paused",
     CONFIG_HISTORY=SANDBOXED["CONFIG_DIR"] / "config-history.jsonl",
     EVENTS_PATH=SANDBOXED["LOG_DIR"] / "events.jsonl", SAMPLES_PATH=SANDBOXED["LOG_DIR"] / "samples.tsv",
-    STDOUT_LOG=SANDBOXED["LOG_DIR"] / "guardian.out.log")
+    STDOUT_LOG=SANDBOXED["LOG_DIR"] / "guardian.out.log",
+    CLAUDE_DESKTOP_CONFIG=SANDBOXED["HOME"] / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json",
+    CODEX_CONFIG=SANDBOXED["HOME"] / ".codex" / "config.toml")
 for _name, _path in SANDBOXED.items():
     assert isinstance(getattr(g, _name), g.Path), _name
     setattr(g, _name, _path)
@@ -1231,7 +1233,8 @@ class RefreshTests(unittest.TestCase):
         auto, review = g.split_tuning({"refresh": {"apps": {"ChatGPT": "auto"}, "min_gb": 4}})
         self.assertEqual(auto, {"refresh": {"min_gb": 4}})
         self.assertEqual(review, {"refresh": {"apps": {"ChatGPT": "auto"}}}, "the diagnosis cannot grant consent")
-        self.assertEqual(self.cfg["refresh"]["apps"], {"ChatGPT": "ask"}, "default is to ask, for ChatGPT only")
+        self.assertEqual(self.cfg["refresh"]["apps"], {"ChatGPT": "ask", "Claude": "ask"},
+                         "default is to ask, for ChatGPT and Claude")
 
 
 class DiskTests(unittest.TestCase):
@@ -1824,14 +1827,14 @@ class MenuTests(unittest.TestCase):
         finally:
             g.os.path.ismount = saved
         self.assertEqual([(i["id"], i["severity"], i["action"]["id"]) for i in many["issues"]],
-                         [("disk-low", "warn", "reclaim"), ("access", "warn", "doctor"),
+                         [("disk-low", "warn", "free_space"), ("access", "warn", "doctor"),
                           ("chrome", "info", "close_duplicate_tabs"), ("archive", "info", "archive")])
         self.assertIn("5.0 GB of old work folders can move to My Passport", many["issues"][3]["title"])
         self.assertEqual(many["top"][0], {"key": "ChatGPT", "gb": 1.0, "n": 118})
         self.assertEqual(many["settings"], {"mode": "nudge", "notify": False, "notify_level": "important",
-                                            "refresh": {"ChatGPT": "ask"}, "archive_offer": True,
-                                            "trim_auto": False})
-        self.assertEqual((many["refreshable"], many["chrome_running"]), (["ChatGPT"], True))
+                                            "refresh": {"ChatGPT": "ask", "Claude": "ask"}, "refresh_auto": False,
+                                            "archive_offer": True, "trim_auto": False})
+        self.assertEqual((many["refreshable"], many["chrome_running"]), (["ChatGPT", "Claude"], True))
 
     def test_the_status_file_is_whole_or_absent(self):
         st = g.build_state(self.cfg, self.snap(), self.menu())
@@ -1934,7 +1937,7 @@ class MenuTests(unittest.TestCase):
         self.assertTrue(g.refresh_waiting(menu["refresh_state"]["ChatGPT"]))
         st = g.build_state(self.cfg, self.snap(), menu)
         self.assertEqual([w["app"] for w in st["refresh_waiting"]], ["ChatGPT"])
-        self.assertEqual(st["refresh_busy"], {"ChatGPT": 1}, "the menu knows its agent is working")
+        self.assertEqual(st["refresh_busy"], {"ChatGPT": 1, "Claude": 1}, "the menu knows its agent is working")
         ids = [i["id"] for i in st["issues"]]
         self.assertIn("waiting:ChatGPT", ids)
         self.assertNotIn("grown:ChatGPT", ids, "one entry about it, not two")
@@ -3307,6 +3310,199 @@ class MenuModeTests(unittest.TestCase):
         self.assertFalse(cfg["menu"]["advanced"], "basic is the default")
         self.assertIn("update", cfg)
         self.assertEqual(cfg["diary"]["keep_months"], 6)
+
+
+class ClaudeLeverTests(unittest.TestCase):
+    """Claude is refreshable like ChatGPT, acts at a lower floor, and its idle virtual machine is
+    a reason of its own."""
+
+    def setUp(self):
+        self.cfg = g.load_config(g.Path("/nonexistent"))
+
+    def grp(self, mb, vm_mb=0, key="Claude"):
+        return {"key": key, "rss_mb": mb, "cpu": 0.0, "n": 10, "pids": [], "class": "ai_app",
+                **({"vm_mb": vm_mb} if vm_mb else {})}
+
+    def test_per_app_floor(self):
+        rcfg = self.cfg["refresh"]
+        self.assertEqual(g.refresh_min_mb(rcfg, "ChatGPT"), 6 * 1024)
+        self.assertEqual(g.refresh_min_mb(rcfg, "Claude"), 4 * 1024)
+        calm = sample(level=2, free=10)       # under pressure
+        self.assertEqual(g.refresh_due("ask", self.grp(4500), calm, self.cfg, {}, 1e6, app="Claude"), "")
+        self.assertIn("acts at 4GB", g.refresh_due("ask", self.grp(3500), calm, self.cfg, {}, 1e6, app="Claude"))
+        self.assertIn("acts at 6GB", g.refresh_due("ask", self.grp(4500, key="ChatGPT"), calm, self.cfg, {}, 1e6,
+                                                   app="ChatGPT"))
+
+    def test_idle_virtual_machine_is_due_even_when_memory_is_calm_and_the_app_is_small(self):
+        rcfg = self.cfg["refresh"]
+        self.assertTrue(g.vm_idle(rcfg, self.grp(3000, vm_mb=2800), 7 * 3600))
+        self.assertFalse(g.vm_idle(rcfg, self.grp(3000, vm_mb=2800), 2 * 3600), "its agent worked two hours ago")
+        self.assertFalse(g.vm_idle(rcfg, self.grp(3000, vm_mb=900), 7 * 3600), "a small machine is not worth it")
+        self.assertFalse(g.vm_idle(rcfg, self.grp(3000, vm_mb=2800), None), "unknown idleness never counts")
+        calm = sample(level=1, free=60)
+        self.assertIn("no memory pressure", g.refresh_due("ask", self.grp(7000, vm_mb=2800), calm, self.cfg, {}, 1e6, app="Claude"))
+        self.assertEqual(g.refresh_due("ask", self.grp(3000, vm_mb=2800), calm, self.cfg, {}, 1e6, app="Claude",
+                                       vm_is_idle=True), "")
+        self.assertIn("refreshed", g.refresh_due("ask", self.grp(3000, vm_mb=2800), calm, self.cfg, {"last": 1e6 - 600},
+                                                 1e6, app="Claude", vm_is_idle=True), "the cooldown still holds")
+
+    def test_the_dialog_names_the_virtual_machine(self):
+        ops = FakeOps(answer="Not now")
+        g.refresh_ask("Claude", self.cfg, {}, 5.5, 7 * 3600, ops, vm_gb=2.8)
+        text = [c[1] for c in ops.calls if c[0] == "ask"][0]
+        self.assertIn("2.8 GB of it is its virtual machine", text)
+        self.assertIn("only a restart of Claude gives back", text)
+
+    def test_refresh_measures_the_virtual_machine_with_the_app(self):
+        class VMOps(FakeOps):
+            def processes(self, cfg):
+                procs = super().processes(cfg)
+                vm = P(7777, "/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/"
+                             "com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine",
+                       rss_mb=2800)
+                g.classify([vm], cfg, UID)
+                vm.vm_of, vm.key = "ChatGPT", "ChatGPT"
+                return procs + ([vm] if 7777 in self.alive_pids else [])
+        ops = VMOps()
+        ops.alive_pids.add(7777)
+        before, fam, main = g._refresh_measure(ops, self.cfg, "ChatGPT")
+        self.assertEqual(before["vm_mb"], 2800)
+        self.assertTrue(all(p.pid != 7777 for p in fam), "the machine is never quit directly")
+        self.assertGreater(before["app_mb"], 2800)
+
+    def test_basic_mode_switch_sets_every_app_at_once(self):
+        self.assertEqual(g.MENU_SETTINGS["refresh_auto"][True], {"refresh": {"apps": {"ChatGPT": "auto", "Claude": "auto"}}})
+        self.assertEqual(g.MENU_SETTINGS["refresh_auto"][False], {"refresh": {"apps": {"ChatGPT": "ask", "Claude": "ask"}}})
+
+    def test_no_ai_on_this_mac_skips_the_diagnosis_once_a_day(self):
+        saved = (g.find_ai_command, g.note_writers, g.LOG_DIR, g.EVENTS_PATH)
+        tmp = g.Path(tempfile.mkdtemp(dir=SANDBOX))
+        g.LOG_DIR, g.EVENTS_PATH = tmp, tmp / "events.jsonl"
+        try:
+            g.find_ai_command = lambda cfg: (None, None)
+            g.note_writers = lambda cfg: []
+            ai = {}
+            day = g.datetime(2026, 11, 23).date()
+            self.assertTrue(g.diagnosis_writer_missing(self.cfg, ai, day))
+            self.assertTrue(g.diagnosis_writer_missing(self.cfg, ai, day))
+            skipped = [e for e in g.read_events(1) if e["kind"] == "ask"]
+            self.assertEqual(len(skipped), 1, "said once a day")
+            self.assertEqual(skipped[0]["result"], "skipped")
+            g.find_ai_command = lambda cfg: ("claude", "/usr/local/bin/claude")
+            self.assertFalse(g.diagnosis_writer_missing(self.cfg, ai, day))
+        finally:
+            g.find_ai_command, g.note_writers, g.LOG_DIR, g.EVENTS_PATH = saved
+
+
+class FreeSpaceTests(unittest.TestCase):
+    """The review tier made clickable: candidates, the dialog, and the second-copy picker."""
+
+    def setUp(self):
+        self.cfg = g.load_config(g.Path("/nonexistent"))
+        self.home = g.Path(tempfile.mkdtemp(dir=SANDBOX))
+        (self.home / "Downloads" / "bigfolder").mkdir(parents=True)
+        (self.home / "Downloads" / "movie.mov").write_bytes(b"x")
+
+    def test_candidates_merge_sources_and_skip_small_things(self):
+        plan = {"days": 30, "move": [{"root": str(self.home / "Documents/Codex"), "name": "old-project",
+                                      "path": str(self.home / "Documents/Codex/old-project"), "mb": 5100, "age_days": 41}]}
+        sessions = {"days": 60, "move": [{"root": str(self.home / ".codex/sessions/2026"), "name": "08",
+                                          "path": str(self.home / ".codex/sessions/2026/08"), "mb": 2200, "age_days": 90}]}
+        big = [(9300, "2026-09-10", str(self.home / "Downloads/movie.mov")),
+               (1200, "2026-10-01", str(self.home / "Downloads/bigfolder")),
+               (5100, "2026-10-02", str(self.home / "Documents/Codex/old-project")),      # already in the plan
+               (120, "2026-11-01", str(self.home / "Downloads/small.zip"))]
+        cands = g.free_space_candidates(self.cfg, plan, big, sessions, home=self.home)
+        self.assertEqual([c["id"].split(":")[0] for c in cands], ["file", "work", "codex", "big"], "biggest first, no duplicate")
+        self.assertEqual([c["kind"] for c in cands], ["file", "folder", "folder", "folder"])
+        self.assertIn("Codex threads from 2026-08", cands[2]["label"])
+        self.assertEqual(cands[3]["days"], 0, "a big folder in Downloads is movable regardless of age")
+        self.assertTrue(all(c["mb"] >= 300 for c in cands))
+
+    def test_dialog_offers_only_what_is_possible(self):
+        cands = [{"id": "file:a", "kind": "file", "mb": 9300, "label": "a", "path": "/x/a"},
+                 {"id": "work:b", "kind": "folder", "mb": 5100, "label": "b", "path": "/x/b", "root": "/x", "name": "b", "days": 30},
+                 {"id": "big:c", "kind": "folder", "mb": 1200, "label": "c", "path": "/x/c", "root": "/x", "name": "c", "days": 0}]
+        spec = g.free_space_dialog(cands, 18.2, 20, {"name": "My Passport", "path": "/Volumes/My Passport", "free_mb": 900000})
+        labels = [b["label"] for b in spec["buttons"]]
+        self.assertEqual(labels, ["Close", "Show it in Finder", "Move it to My Passport", "Move all 2 folders (6.2 GB)"])
+        self.assertEqual(spec["choices"]["items"][0]["id"], "file:a")
+        self.assertTrue(spec["buttons"][3]["args"]["all"])
+        no_drive = g.free_space_dialog(cands, 18.2, 20, None)
+        self.assertEqual([b["label"] for b in no_drive["buttons"]], ["Close", "Show it in Finder"])
+        self.assertIn("Plug in an external drive", no_drive["intro"])
+        empty = g.free_space_dialog([], 25.0, 20, None)
+        self.assertEqual([b["label"] for b in empty["buttons"]], ["Close"])
+        self.assertIn("Nothing big enough", empty["intro"])
+
+    def test_move_picks_one_or_all_and_never_a_file(self):
+        calls = []
+        saved = (g.archive_plan, g.archive_run, g.sample_system)
+        g.archive_plan = lambda cfg, days=None, to=None, only=None, roots=None: {
+            "move": [{"name": only[0]}] if only and only[0] != "gone" else [], "volume": {"name": to}, "why": "it moved"}
+        g.archive_run = lambda cfg, plan, announce=False: (calls.append(plan["move"][0]["name"]) or
+                                                          {"moved": [{"name": plan["move"][0]["name"], "mb": 1000}], "kept": []})
+        g.sample_system = lambda: {"disk_free_gb": 31.0}
+        try:
+            menu = {"free_space": {"cands": [
+                {"id": "file:a", "kind": "file", "mb": 9300, "path": "/x/a"},
+                {"id": "work:b", "kind": "folder", "mb": 5100, "path": "/x/b", "root": "/x", "name": "b", "days": 30},
+                {"id": "big:c", "kind": "folder", "mb": 1200, "path": "/x/c", "root": "/x", "name": "c", "days": 0},
+                {"id": "work:gone", "kind": "folder", "mb": 800, "path": "/x/gone", "root": "/x", "name": "gone", "days": 30}],
+                "volume": {"name": "My Passport", "path": "/Volumes/My Passport"}}}
+            res = g.free_space_move(self.cfg, menu, "work:b")
+            self.assertEqual(calls, ["b"])
+            self.assertTrue(res["ok"])
+            self.assertIn("31.0 GB free now", res["text"])
+            res = g.free_space_move(self.cfg, menu, "file:a")
+            self.assertFalse(res["ok"], "a file is never moved from here")
+            calls.clear()
+            res = g.free_space_move(self.cfg, menu, None, everything=True)
+            self.assertEqual(calls, ["b", "c"], "every folder, the vanished one skipped")
+            self.assertIn("Stayed: gone", res["text"])
+            self.assertFalse(g.free_space_move(self.cfg, {}, "work:b")["ok"], "no list yet")
+        finally:
+            g.archive_plan, g.archive_run, g.sample_system = saved
+
+    def test_second_copy_dialog_lists_the_other_drives(self):
+        homes = {"drive": "My Passport", "single": [1, 2, 3], "mb": 5000}
+        vols = [{"name": "My Passport", "path": "/Volumes/My Passport", "free_mb": 100000},
+                {"name": "Backup2", "path": "/Volumes/Backup2", "free_mb": 400000}]
+        spec = g.second_copy_dialog(homes, vols)
+        self.assertEqual([i["id"] for i in spec["choices"]["items"]], ["/Volumes/Backup2"])
+        self.assertIn("3 archived folders (4.9 GB) exist only on My Passport", spec["intro"])
+        self.assertEqual(spec["buttons"][-1]["action"], "second_copy")
+
+
+class McpConfigTests(unittest.TestCase):
+    """Registering the MCP server edits only its own entry in each client's config."""
+
+    def test_claude_desktop_json_merge_keeps_everything_else(self):
+        entry = {"command": "/usr/bin/python3", "args": ["/x/guardian_mcp.py"]}
+        before = json.dumps({"mcpServers": {"other": {"command": "node", "args": ["a.js"]}}, "theme": "dark"})
+        after = json.loads(g.mcp_merge_json(before, entry))
+        self.assertEqual(after["mcpServers"]["other"], {"command": "node", "args": ["a.js"]})
+        self.assertEqual(after["mcpServers"]["guardian"], entry)
+        self.assertEqual(after["theme"], "dark")
+        self.assertEqual(json.loads(g.mcp_merge_json("", entry)), {"mcpServers": {"guardian": entry}})
+        again = json.loads(g.mcp_merge_json(json.dumps(after), dict(entry, command="/other/python3")))
+        self.assertEqual(again["mcpServers"]["guardian"]["command"], "/other/python3", "replaced, not duplicated")
+        with self.assertRaises(ValueError):
+            g.mcp_merge_json("{not json", entry)
+
+    def test_codex_toml_merge_replaces_only_its_table(self):
+        entry = {"command": "/usr/bin/python3", "args": ["/x/guardian_mcp.py"]}
+        before = 'model = "o3"\n\n[mcp_servers.other]\ncommand = "node"\nargs = ["a.js"]\n'
+        after = g.mcp_merge_toml(before, entry)
+        self.assertIn('model = "o3"', after)
+        self.assertIn("[mcp_servers.other]", after)
+        self.assertTrue(after.rstrip().endswith('[mcp_servers.guardian]\ncommand = "/usr/bin/python3"\nargs = ["/x/guardian_mcp.py"]'))
+        twice = g.mcp_merge_toml(after, dict(entry, command="/other/python3"))
+        self.assertEqual(twice.count("[mcp_servers.guardian]"), 1, "replaced, not duplicated")
+        self.assertIn('command = "/other/python3"', twice)
+        self.assertIn("[mcp_servers.other]", twice)
+        self.assertEqual(g.mcp_merge_toml("", entry).splitlines()[0], "[mcp_servers.guardian]")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

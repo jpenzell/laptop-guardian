@@ -28,10 +28,11 @@ every change since, is in [CHANGELOG.md](CHANGELOG.md).
 
 | part | what | tests |
 |---|---|---|
-| `guardian.py` | the watchdog: memory pressure, process classes, tiered actions, diary, `ask` | 132 tests (policy + macOS parsers on output recorded from a real Mac); they run in a throwaway folder and cannot write to the real diary or settings |
+| `guardian.py` | the watchdog: memory pressure, process classes, tiered actions, diary, `ask`, `update`, `mcp` | 132 tests (policy + macOS parsers on output recorded from a real Mac); they run in a throwaway folder and cannot write to the real diary or settings |
 | `menubar/` | the shield in the menu bar: what is going on, one-click fixes, a few settings | built and run on a real Mac (macOS 27, Apple silicon); the click path is covered by the guardian tests. It is built for the Mac it is built on, back to macOS 10.15; also built and run on macOS 12.7.6 on an Intel Mac with Swift 5.7 (2026-11-23); macOS 10.15 and 11 are checked against their rules from a newer Mac only |
 | `scratch.py` | the disk side: census of app data folders in tiers, safe reclaim, swap-ceiling check | 17 tests |
 | `archive.py` | old work folders move to an external drive: copy, read the copy back, compare, then remove | 20 tests, plus a real move of 5 GB to a USB drive |
+| `guardian_mcp.py` | Guardian as an MCP tool server for Claude Desktop, Claude Code and Codex | driven over stdio by `test_mcp.py` |
 | `chrome-extension/` | tabs you are done with go to sleep; tabs untouched for days get parked as bookmarks | 64 logic checks that run on any Mac, plus 1 end-to-end run in real Chromium |
 
 The menu bar app opens in a Basic mode (what a non-technical owner needs) and has an
@@ -54,7 +55,7 @@ to only be told about problems. Or by hand:
 ```bash
 git clone https://github.com/jpenzell/laptop-guardian.git ~/laptop-guardian
 cd ~/laptop-guardian
-python3 test_guardian.py && python3 test_scratch.py && python3 test_archive.py   # 169 tests, should say OK three times
+python3 test_guardian.py && python3 test_scratch.py && python3 test_archive.py && python3 test_mcp.py   # should say OK four times
 python3 guardian.py menu install       # the shield in the menu bar (builds a small app; needs Apple's Command Line Tools)
 python3 guardian.py scratch       # what is filling the disk
 python3 guardian.py status        # what it sees right now
@@ -105,6 +106,30 @@ autopilot: ON   mode=act   agent loaded: True   paused: False
   Last 24h: 1 pressure episodes, under pressure 4% of the time, 3 actions. Usual suspects: Google Chrome, agent:codex.
 ```
 
+## Talk to it from Claude or ChatGPT (MCP)
+
+```bash
+python3 guardian.py mcp install        # Claude Desktop, Claude Code and the Codex CLI, in one go
+python3 guardian.py mcp status
+```
+
+Guardian is also an MCP tool server (`guardian_mcp.py`, standard library only). Once
+registered, any conversation in those apps can call it: "ask Guardian why this Mac is slow",
+"show Guardian's report for yesterday", "have Guardian refresh ChatGPT at the next quiet
+moment". The tools:
+
+| tool | what |
+|---|---|
+| `guardian_status`, `guardian_report`, `guardian_diary`, `guardian_doctor`, `guardian_disk`, `guardian_config`, `guardian_update_check` | read everything Guardian knows |
+| `guardian_refresh`, `guardian_trim`, `guardian_pause`, `guardian_resume` | act, through the running helper and its safeguards (an app is never refreshed while its agent works) |
+| `guardian_set` | the settings the menu bar app can change: mode, notifications, refresh consent, auto-trim, archive offers |
+| `guardian_tune` | threshold changes; applied only inside Guardian's own ranges, the rest saved for you to review; `config --undo` reverts |
+
+What it cannot do from a conversation: change the code, the kill classes or the protect
+list. Improvement to the program itself goes the normal way: a Claude Code or Codex session
+reads the diary through these tools, changes the code, runs the tests, and `update`
+installs it.
+
 ## Keeping it up to date
 
 ```bash
@@ -130,6 +155,31 @@ line, "Show advanced settings and tools", which adds: refresh consent per app, a
 trimming, archive offers and the archive button, agent threads and their size, the
 fresh-thread hand-off, the AI diagnosis, and the log folder. The same switch is
 `menu.advanced` in the config.
+
+## Claude, the Cowork machine, and the lever Guardian did not have
+
+Two weeks on an 8 GB Mac showed Claude as the largest holder most days, 5 to 7 GB, of which
+2.8 GB was Cowork's virtual machine, which stays resident for days and is released only
+when Claude quits. Guardian could refresh ChatGPT but had no lever on Claude. Now:
+
+- Claude is on the refresh list (`refresh.apps.Claude`, "ask" by default), with its own
+  floor (`refresh.min_gb_apps.Claude`, 4 GB) and its own idle signal (Claude Code transcripts
+  and Cowork session files).
+- An idle virtual machine is a reason of its own: when it holds more than `refresh.vm_idle_gb`
+  (2 GB) and Claude's agent has been idle for `refresh.vm_idle_hours` (6), a refresh is due
+  even if memory is calm right now. The dialog says how much of the app is the machine.
+- The Basic settings have one switch for it: "Refresh it by itself while I am away" sets
+  Claude and ChatGPT to auto; "Ask me first" sets both back to ask. Autopilot (act mode) is
+  required for auto to act unasked.
+
+## Free up disk space: one click
+
+The disk census measures Downloads, old Codex threads and work folders but never touched
+them. Now the shield has "Free up disk space": the biggest of those, one picker, and the
+buttons "Move it to <drive>" (a checked, restorable archive), "Move all folders" and "Show it
+in Finder" (for files, which Guardian never moves). Below the disk floor it opens by itself
+once a day while you are at the keyboard. `guardian.py disk --free` prints the same list.
+"A second copy of your archives" is a picker too: choose the second drive, click, done.
 
 ## The shield in the menu bar
 
@@ -623,13 +673,14 @@ guardian.py report --hours 24      episodes, usual suspects, what Guardian did (
 guardian.py ask                    Claude Code / Codex diagnoses the diary (`claude` on PATH, or the engine inside the ChatGPT app)
 guardian.py config --apply-suggestion   apply the config change `ask` proposed
 guardian.py scratch                disk census by tier; --reclaim safe|safe-old|all [--yes]
-guardian.py disk                   free space, where it went, what comes back on its own; --snapshot, --big
+guardian.py disk                   free space, where it went, what comes back on its own; --snapshot, --big, --free
 guardian.py refresh [APP]          quit, clean and reopen a bloated AI app while idle; --now, --when-quiet, --cancel, --mode ask|auto|never
 guardian.py archive                old work folders to an external drive (dry run); --yes, --list, --restore NAME
 guardian.py chrome                 tab census: how many tabs, how many duplicates
 guardian.py chrome --close-duplicates   close duplicate URLs (all stay in History)
 guardian.py doctor                 check install, permissions, swap ceiling, login items, whether a newer version is published
 guardian.py update [--check] [--force] [--no-tests]   fetch the newest version, test it, rebuild the shield, restart the helper
+guardian.py mcp install|uninstall|status [--client all|claude-desktop|claude-code|codex]   Guardian as an MCP tool server
 guardian.py --version              the release and the commit it came from
 guardian.py install | uninstall    launchd agent
 guardian.py trim [--yes]           close an AI app's idle helper programs (dry run without --yes)

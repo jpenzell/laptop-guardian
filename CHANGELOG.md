@@ -5,9 +5,27 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
-## 1.0.0 (2026-11-27)
+## 1.0.0 (2026-12-01)
 
 The close-out release. Everything below ran on two Macs for two weeks first.
+
+- A lever on Claude: Claude joins the refresh list with a 4 GB floor and its own idle
+  signals; an idle Cowork virtual machine (over 2 GB, agent idle 6 hours) makes a refresh due
+  on its own; the dialog names the machine; one Basic-mode switch sets Claude and ChatGPT to
+  refresh by themselves or to ask.
+- "Free up disk space": the review tier made clickable. The biggest items in Downloads,
+  Documents, Desktop, old Codex thread months and unused work folders, in one picker; a
+  folder moves to the drive as a checked archive, a file is shown in Finder; offered by
+  itself once a day below the disk floor while the owner is at the keyboard.
+- "A second copy of your archives" picks the drive and copies on one click instead of
+  opening instructions.
+- Guardian as an MCP tool server (`guardian_mcp.py`): `mcp install` registers it with Claude
+  Desktop, Claude Code and the Codex CLI. Reads everything; acts only through the running
+  helper; settings and bounded tuning only.
+- Samples land on a fixed beat (one interval after each cycle starts) instead of drifting
+  by the length of the cycle.
+- A Mac with no AI command skips the daily diagnosis quietly, once a day in the diary,
+  instead of failing it every day.
 
 - `guardian.py update` fetches the newest version, fast-forwards, runs the three test files
   on this Mac, rebuilds the menu bar app and reinstalls the helper (which also repairs the

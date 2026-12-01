@@ -159,6 +159,10 @@ Still open, in order of value:
 - **Two-Mac view.** Both diaries carry the Mac's name; a later version can show the other
   Mac's last digest via a write-only mirror.
 - **"Take turns."** Two heavy AI apps told to yield to each other rather than both being
-  trimmed; never designed in detail.
+  trimmed; never designed in detail. The refresh list now covers both apps, which is the
+  blunt version of this.
+- **A diary mirror for the Mac without an AI.** OldBoy has no Claude or Codex command, so
+  its daily diagnosis is skipped. A Dropbox mirror of its diary, read by the Air's
+  diagnosis, or the MCP server reached from the other Mac, would cover it.
 - **Notification permission in `doctor`**, now that two paths exist (the app, then
   osascript): say which one is allowed.
