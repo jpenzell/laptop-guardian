@@ -95,7 +95,7 @@ jobs:
           test "$(pgrep -f 'Guardian.app/Contents/MacOS/Guardian' | wc -l | tr -d ' ')" = "1"
           /Applications/Guardian.app/Contents/MacOS/Guardian --menu | grep -c "This Mac's Guardian"
       - uses: actions/upload-artifact@v4
-        if: matrix.os == 'macos-latest'
+        if: matrix.os == 'macos-15'
         with:
           name: Guardian-unsigned.dmg
           path: menubar/build/Guardian.dmg
