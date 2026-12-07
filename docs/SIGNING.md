@@ -48,10 +48,13 @@ back by anyone, including assistants; they are only handed to the release build.
 
 ## Part 4: a release
 
-Pushing the branch `release` (or Actions > Release > Run workflow) builds Guardian for Apple
-silicon and Intel with its helper inside, signs it, has Apple notarize it, and publishes
-`Guardian.dmg` on the repository's Releases page as `v<version>`. Without the secrets the same
-build is published unsigned, with a note telling people about "Open Anyway".
+On github.com open the repository > **Actions > Release > Run workflow**, tick **Publish**, and
+click the green button (pushing the branch `release` does the same). About ten minutes later
+`Guardian.dmg` is on the repository's Releases page as `v<version>`: built for Apple silicon and
+Intel with its helper inside, signed, and notarized by Apple. With Publish unticked the same run
+is a rehearsal: it builds the disk image and keeps it with the run without publishing anything.
+Without the secrets the build is unsigned, and a published one carries a note telling people
+about "Open Anyway".
 
 To check a downloaded copy: `spctl -a -vv -t install Guardian.dmg` should say
 "accepted, source=Notarized Developer ID".

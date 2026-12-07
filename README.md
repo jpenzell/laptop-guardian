@@ -47,7 +47,8 @@ things on its own, or only tell you), sets up its helper and puts a shield in th
 No Terminal. It needs Apple's Command Line Tools for the helper's Python; if they are
 missing, macOS offers to install them, and you open Guardian again afterwards. To update,
 the shield says when a newer Guardian is out and opens its download page; drag the new one
-over the old one.
+over the old one. (If that page is empty, the first signed download has not been published
+yet; use the source install below until it is.)
 
 **Or from the source,** one line, on a Mac (this is the way to follow day-to-day changes and
 to change the code):

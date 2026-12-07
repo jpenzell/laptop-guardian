@@ -1,15 +1,22 @@
 name: Release
 
 # Builds the downloadable Guardian.dmg and publishes it as a GitHub release.
-# Runs when the branch `release` is pushed (the release is tagged v<VERSION from guardian.py>),
-# or by hand from the Actions page. With the five signing secrets set (docs/SIGNING.md) the
-# app and the disk image are signed with the Developer ID and notarized by Apple; without
-# them the build is signed ad hoc and macOS will warn the person who downloads it.
+# Run it by hand from the Actions page (Release > Run workflow): with "Publish" unticked it only
+# builds the disk image and keeps it with the run, a rehearsal; ticked, it publishes the release,
+# tagged v<VERSION from guardian.py>. Pushing the branch `release` also publishes. With the five
+# signing secrets set (docs/SIGNING.md) the app and the disk image are signed with the Developer
+# ID and notarized by Apple; without them the build is signed ad hoc and macOS will warn the
+# person who downloads it.
 
 on:
   push:
     branches: [release]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish on the Releases page (unticked: build only, a rehearsal)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -66,7 +73,7 @@ jobs:
           name: Guardian.dmg
           path: menubar/build/Guardian.dmg
       - name: Publish the release
-        if: github.ref == 'refs/heads/release'
+        if: github.ref == 'refs/heads/release' || inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
