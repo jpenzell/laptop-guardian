@@ -5,6 +5,18 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## 1.3.0 (2026-12-07)
+
+- A Guardian you download and double-click. `Guardian.dmg` holds the app for Apple silicon and
+  Intel with its helper inside; on first launch it asks one question, copies the helper to
+  `~/Library/Application Support/Guardian`, installs it and starts at login. A newer app
+  replaces the helper by itself. An app install learns of updates from GitHub's releases.
+- Built and tested on real Macs for every change (GitHub Actions: macOS 15 on Apple silicon
+  and Intel, and the newest macOS): the Python tests, the extension checks under jsc, the
+  Swift build, and a full install from the disk image on the build machine.
+- Release pipeline: signs with a Developer ID and notarizes when the repository has the
+  secrets (docs/SIGNING.md); publishes the disk image as a release.
+
 ## 1.2.0 (2026-12-07)
 
 - Fixed: the first monthly rollover of a long-lived diary put the current month's lines

@@ -44,7 +44,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -5694,7 +5694,10 @@ def release_check(timeout: int = 20, fetch=None) -> dict:
         out.update(fetched=True, remote=tag, url=data.get("html_url"),
                    behind=1 if version_tuple(tag) > version_tuple(VERSION) else 0)
     except Exception as e:
-        out["error"] = f"could not reach GitHub ({type(e).__name__})"
+        if getattr(e, "code", None) == 404:         # the repository has no release yet: nothing newer
+            out.update(fetched=True, behind=0, remote=None)
+        else:
+            out["error"] = f"could not reach GitHub ({type(e).__name__})"
     return out
 
 

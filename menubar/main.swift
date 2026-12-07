@@ -1279,7 +1279,13 @@ if argv.count >= 2, argv[1] == "--menu" {
 // One shield only. Opened a second time (from the Applications folder while the login copy is
 // running), the new one leaves at once; launchd does not restart a clean exit.
 if let bundleID = Bundle.main.bundleIdentifier {
-    func others() -> Int { NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).count - 1 }
+    // by process, not by count: before the app object exists this process is not in the list yet
+    // (found on a build machine: the second copy counted one, took it for itself, and stayed)
+    func others() -> Int {
+        let me = ProcessInfo.processInfo.processIdentifier
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { $0.processIdentifier != me }.count
+    }
     if others() > 0 {
         Thread.sleep(forTimeInterval: 3)        // an update replaces the old one: give it time to leave
         if others() > 0 { exit(0) }

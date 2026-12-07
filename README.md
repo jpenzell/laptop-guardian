@@ -41,7 +41,16 @@ a professional release still needs.
 
 ## Install (two minutes)
 
-One line, on a Mac:
+**Download:** get `Guardian.dmg` from the [latest release](https://github.com/jpenzell/laptop-guardian/releases/latest),
+open it, drag Guardian into Applications, open Guardian. It asks one question (fix safe
+things on its own, or only tell you), sets up its helper and puts a shield in the menu bar.
+No Terminal. It needs Apple's Command Line Tools for the helper's Python; if they are
+missing, macOS offers to install them, and you open Guardian again afterwards. To update,
+the shield says when a newer Guardian is out and opens its download page; drag the new one
+over the old one.
+
+**Or from the source,** one line, on a Mac (this is the way to follow day-to-day changes and
+to change the code):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jpenzell/laptop-guardian/main/install.sh | bash
@@ -142,12 +151,9 @@ does not give two shields. If its helper is not running, the menu says so and ha
 Updating never takes the shield away: the new one is built first, and if that fails the one
 you have stays and the update says so.
 
-The first install is still one line in Terminal, because a Mac will not run a program it
-has never seen without either that or an app signed by a registered developer. A
-downloadable, double-click Guardian needs two things that are decisions, not code: GitHub's
-build machines switched on for this repository (they compile and test the app on real Macs;
-`.github/workflows/ci.yml` is ready), and an Apple Developer ID so macOS opens it without a
-warning. See PLAN.md.
+The downloaded app needs no Terminal at all. Whether macOS opens it without complaint
+depends on the release being signed with an Apple Developer ID; [docs/SIGNING.md](docs/SIGNING.md)
+has the steps, and an unsigned release says so on its page.
 
 ## How is it doing? (the status page)
 

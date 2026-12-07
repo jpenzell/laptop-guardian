@@ -3915,6 +3915,12 @@ class AppInstallTests(unittest.TestCase):
         down = g.release_check(fetch=offline)
         self.assertIsNone(down["behind"])
         self.assertIn("could not reach GitHub", down["error"])
+        def no_release_yet(url):
+            e = OSError("HTTP Error 404")
+            e.code = 404
+            raise e
+        none = g.release_check(fetch=no_release_yet)
+        self.assertEqual((none["behind"], none["error"]), (0, None), "no release published yet is not an error")
 
 
 if __name__ == "__main__":

@@ -143,21 +143,11 @@ path, signing hooks in the build.
 
 Still open, in order of value:
 
-- **A Guardian you download and double-click.** Three steps, in this order:
-  1. Switch on GitHub Actions for the repository (Settings > Actions > General > Allow all
-     actions). `.github/workflows/ci.yml` then runs the tests and builds the app on macOS 13
-     and 14 for every change. That ends "the Swift was not compiled" as a risk.
-  2. Put the helper inside the app: `build.sh` copies `guardian.py`, `scratch.py`,
-     `archive.py`, `guardian_mcp.py` and the extension into `Guardian.app/Contents/Resources`;
-     on first launch the app copies them to `~/Library/Application Support/Guardian`, runs
-     `install` from there and offers autopilot. Updates then arrive as a new app (Sparkle, or a
-     release check against GitHub), not `git pull`. About 100 lines of Swift, to be written
-     against CI, not blind.
-  3. Sign and notarize in CI with a Developer ID (secrets in the repository; `build.sh`
-     already reads `GUARDIAN_SIGN_IDENTITY` / `GUARDIAN_NOTARY_PROFILE`), and attach
-     `Guardian.dmg` to each GitHub release. Without step 3 a downloaded app is blocked by
-     Gatekeeper until the owner allows it in System Settings.
-
+- **Sign the downloadable Guardian.** The download exists (1.3.0: helper inside the app,
+  first-run setup, disk image, built and install-tested on real Macs by CI). What is left is
+  the Developer ID: enroll, make the certificate, save five secrets in the repository
+  (docs/SIGNING.md), push the `release` branch. Until then releases are unsigned and macOS
+  makes the owner click "Open Anyway" once.
 - **Ship signed.** `build.sh` signs and notarizes once a Developer ID exists (about $99 a year
   from Apple). Without it a fresh Mac has to right-click-open the shield once. The helper
   needs nothing.

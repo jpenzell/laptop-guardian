@@ -89,8 +89,11 @@ jobs:
           pgrep -lf "Guardian.app/Contents/MacOS/Guardian"
           kill -USR1 "$(pgrep -f 'Guardian.app/Contents/MacOS/Guardian' | head -1)"; sleep 3
           cat "$HOME/Library/Logs/guardian/menubar-check.txt" || true
-          /Applications/Guardian.app/Contents/MacOS/Guardian & sleep 6
+          /Applications/Guardian.app/Contents/MacOS/Guardian & sleep 8
           test "$(pgrep -f 'Guardian.app/Contents/MacOS/Guardian' | wc -l | tr -d ' ')" = "1"
+          open -n -g /Applications/Guardian.app; sleep 8
+          test "$(pgrep -f 'Guardian.app/Contents/MacOS/Guardian' | wc -l | tr -d ' ')" = "1"
+          /Applications/Guardian.app/Contents/MacOS/Guardian --menu | grep -c "This Mac's Guardian"
       - uses: actions/upload-artifact@v4
         if: matrix.os == 'macos-latest'
         with:
