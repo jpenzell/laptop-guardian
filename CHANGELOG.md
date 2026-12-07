@@ -5,6 +5,16 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## 1.3.1 (2026-12-07)
+
+- The disk report names the folder. The first real Mac lost 22.7 GB to "Other Application
+  Support" in one afternoon and nothing could say whose folder it was. The two rows that mean
+  "every other app's data" (Other Application Support, App containers) now record their biggest
+  folders with each snapshot; the report and the fast-drop notification say which folder grew,
+  or, on the first snapshot after this update, which are biggest now.
+- The status page no longer prints "last asked Nones before" when the Chrome extension has not
+  checked in since the helper started.
+
 ## 1.3.0 (2026-12-07)
 
 - A Guardian you download and double-click. `Guardian.dmg` holds the app for Apple silicon and

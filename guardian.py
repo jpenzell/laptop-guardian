@@ -44,7 +44,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -2233,7 +2233,11 @@ def disk_drop_job(cfg: dict, fell_gb: float, quiet: str = "") -> dict:
         # swap is left out of the drop itself, so it must not be named as the cause either
         grew = [(n, mb) for n, mb in diff["changes"] if mb >= 200 and n != "Swap files"][:3]
         if grew:
-            text += f" Grew since {prev['ts'][11:16]}: " + ", ".join(f"{n} +{mb / 1024:.1f}GB" for n, mb in grew) + "."
+            def mostly(n):
+                g = ((diff.get("inside") or {}).get(n) or {}).get("grew") or []
+                return f" (mostly {g[0][0]})" if g else ""
+            text += (f" Grew since {prev['ts'][11:16]}: "
+                     + ", ".join(f"{n} +{mb / 1024:.1f}GB{mostly(n)}" for n, mb in grew) + ".")
         else:
             text += " Nothing guardian measures grew; see `guardian.py disk`."
     else:
@@ -5972,7 +5976,8 @@ def mirror_text(cfg: dict, doctor_text: str = "") -> str:
                   "- Biggest: " + ", ".join(f"{t['key']} {t['gb']} GB" for t in (st.get("top") or [])[:5]),
                   "- Needs a look: " + ("; ".join(i["title"] for i in st.get("issues") or []) or "nothing"),
                   f"- Chrome extension: running {st.get('chrome_ext') or 'unknown'}, on disk {st.get('chrome_ext_here')}, "
-                  f"last asked {st.get('chrome_link_age')}s before",
+                  + (f"last asked {st.get('chrome_link_age')}s before" if st.get("chrome_link_age") is not None
+                     else "has not asked since the helper started"),
                   f"- Update: {st.get('update_behind') or 0} published change(s) not installed"]
     else:
         lines.append("- No state file: the helper has not written one.")

@@ -152,6 +152,9 @@ TIER_ORDER = {"safe": 0, "safe-old": 1, "review": 2, "report": 3}
 # Rows that mean "this folder minus everything named elsewhere", so that no byte is counted
 # twice and the rows can be added up and compared with the change in free space.
 REMAINDER = {"Other app caches", "Claude desktop data", "Other Application Support", "App containers"}
+# Remainder rows that hold many apps' folders: these also say which folders inside are biggest.
+BREAKDOWN = {"Other Application Support", "App containers"}
+PARTS_KEPT, PARTS_MIN_MB = 15, 50
 
 
 def du_kb(path: Path) -> int:
@@ -170,6 +173,38 @@ def du_kb(path: Path) -> int:
             except OSError:
                 pass
     return total // 1024
+
+
+def du_children_kb(path: Path):
+    """(size of the folder in KB, {child folder: KB}) from one pass over it. For the rows that
+    mean "everything else in here": 22 GB appeared in Application Support on the first real Mac
+    in an afternoon and the ledger could only say "Other Application Support"."""
+    if shutil.which("du"):
+        try:
+            out = subprocess.run(["du", "-k", "-d", "1", str(path)], capture_output=True, text=True,
+                                 timeout=600).stdout
+            total, kids = None, {}
+            for line in out.splitlines():
+                kb, _, name = line.partition("\t")
+                if not kb.strip().isdigit():
+                    continue
+                q = Path(name)
+                if q == path:
+                    total = int(kb)
+                elif q.parent == path:
+                    kids[q] = int(kb)
+            if total is not None:
+                return total, kids
+        except Exception:
+            pass
+    kids = {}
+    try:
+        for c in path.iterdir():
+            if c.is_dir() and not c.is_symlink():
+                kids[c] = du_kb(c)
+    except OSError:
+        pass
+    return du_kb(path), kids
 
 
 def readable(path) -> bool:
@@ -214,15 +249,31 @@ def census(home: Path = None, only_app: str = None) -> list:
         found.append((name, tier, what, method, app, paths))
     rows = []
     for name, tier, what, method, app, paths in found:
+        kids = {}
+        if name in BREAKDOWN:
+            for p in paths:
+                memo[p], inside_p = du_children_kb(p)
+                kids.update(inside_p)
         kb = sum(du(p) for p in paths)
+        parts = None
         if name in REMAINDER:
             inside = {q for other in found if other[0] != name for q in other[5]
                       if any(p in q.parents for p in paths)}
             outermost = [q for q in inside if not any(r in q.parents for r in inside)]
             kb = max(0, kb - sum(du(q) for q in outermost))
-        rows.append({"name": name, "tier": tier, "what": what, "method": method, "app": app,
-                     "paths": [str(p) for p in paths], "mb": kb // 1024,
-                     "unreadable": any(not readable(p) for p in paths)})
+            if kids:
+                # each child folder minus what is named in another row, biggest first
+                own = {c: c_kb - sum(du(q) for q in outermost if q == c or c in q.parents)
+                       for c, c_kb in kids.items()}
+                big = sorted(((c.name, v // 1024) for c, v in own.items() if v // 1024 >= PARTS_MIN_MB),
+                             key=lambda t: -t[1])[:PARTS_KEPT]
+                parts = dict(big)
+        row = {"name": name, "tier": tier, "what": what, "method": method, "app": app,
+               "paths": [str(p) for p in paths], "mb": kb // 1024,
+               "unreadable": any(not readable(p) for p in paths)}
+        if parts:
+            row["parts"] = parts
+        rows.append(row)
     rows.sort(key=lambda r: (-r["mb"], TIER_ORDER[r["tier"]]))
     return rows
 
@@ -305,6 +356,9 @@ def ledger_entry(rows: list, buckets: list, free_gb, ts: float, access: str = No
     items = {r["name"]: r["mb"] for r in rows if not r.get("unreadable")}
     items.update({b["name"]: b["mb"] for b in buckets})
     entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts)), "free_gb": free_gb, "items": items}
+    parts = {r["name"]: r["parts"] for r in rows if r.get("parts") and not r.get("unreadable")}
+    if parts:
+        entry["parts"] = parts
     blind = sorted(r["name"] for r in rows if r.get("unreadable"))
     if blind:
         entry["unreadable"] = blind
@@ -328,8 +382,22 @@ def ledger_diff(old: dict, new: dict) -> dict:
     if old.get("free_gb") is not None and new.get("free_gb") is not None:
         used_mb = round((old["free_gb"] - new["free_gb"]) * 1e9 / (1024 * 1024))
     unexplained = None if used_mb is None else used_mb - sum(mb for _, mb in changes)
+    # for a row that holds many apps' folders: which folders inside it grew, or (when the older
+    # snapshot was taken before folders were recorded) which are biggest now
+    inside = {}
+    for n, mb in changes:
+        now = (new.get("parts") or {}).get(n)
+        if not now or mb <= 0:
+            continue
+        was = (old.get("parts") or {}).get(n)
+        top = sorted(now.items(), key=lambda t: -t[1])[:3]
+        grew = []
+        if was is not None:
+            grew = sorted(((c, v - was.get(c, 0)) for c, v in now.items() if v - was.get(c, 0) >= 300),
+                          key=lambda t: -t[1])[:3]
+        inside[n] = {"grew": grew, "now": top, "compared": was is not None}
     return {"from": old["ts"], "to": new["ts"], "used_mb": used_mb, "changes": changes,
-            "unexplained_mb": unexplained, "unreadable": blind}
+            "unexplained_mb": unexplained, "unreadable": blind, "inside": inside}
 
 
 def render_ledger_diff(diff: dict, min_mb: int = 100, top: int = 8) -> list:
@@ -343,8 +411,15 @@ def render_ledger_diff(diff: dict, min_mb: int = 100, top: int = 8) -> list:
         return [f"since {diff['from'][5:16].replace('T', ' ')}: not compared. One of the two snapshots was taken "
                 "without permission to read every folder, so what looks like growth was only hidden before."]
     shown = [c for c in diff["changes"] if abs(c[1]) >= min_mb][:top]
+    gb = lambda mb: f"{mb / 1024:.1f} GB"
     for name, mb in shown:
         lines.append(f"    {sign(mb):>9}  {name}")
+        ins = (diff.get("inside") or {}).get(name)
+        if ins and mb >= 500:
+            if ins["grew"]:
+                lines.append("               inside it: " + ", ".join(f"{c} +{gb(d)}" for c, d in ins["grew"]))
+            elif not ins["compared"] and ins["now"]:
+                lines.append("               biggest inside it now: " + ", ".join(f"{c} {gb(v)}" for c, v in ins["now"]))
     if not shown:
         lines.append("    nothing measured changed by more than 0.1 GB")
     un = diff["unexplained_mb"]

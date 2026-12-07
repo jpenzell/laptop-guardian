@@ -174,6 +174,34 @@ class ScratchTests(unittest.TestCase):
             "Other Application Support", "Chrome caches"))
         self.assertEqual(under_support, scratch.du_kb(self.home / "Library/Application Support") // 1024)
 
+    def test_the_everything_else_rows_say_which_folders_inside_are_biggest(self):
+        """The first real Mac lost 22 GB to "Other Application Support" in an afternoon and the
+        report could not say which app's folder it was."""
+        mk(self.home / "Library/Application Support/BigApp/store/blob.bin", 300 * 1024)
+        mk(self.home / "Library/Application Support/SmallApp/data.bin", 60 * 1024)
+        mk(self.home / "Library/Application Support/Tiny/x", 1024)
+        mk(self.home / "Library/Application Support/Google/Chrome/Default/History", 80 * 1024)
+        row = self.by(self.rows(), "Other Application Support")
+        self.assertEqual(list(row["parts"].items()), [("BigApp", 300), ("Google", 80), ("SmallApp", 60)],
+                         "biggest first; Chrome's caches are another row, so only the rest of Google counts here")
+        self.assertNotIn("Tiny", row["parts"], "under 50 MB is not worth a line")
+        self.assertNotIn("Claude", row["parts"], "Claude's whole folder is named in other rows")
+        self.assertEqual(row["mb"], 441, "the row itself still adds up: 300 + 60 + 1 + 80")
+        # and the ledger carries it, names the folder that grew, or the biggest when it cannot compare
+        old = scratch.ledger_entry([{"name": "Other Application Support", "mb": 2000}], [], 44.0, 1_000_000)
+        new = scratch.ledger_entry([{"name": "Other Application Support", "mb": 25000,
+                                     "parts": {"BigApp": 23500, "Other": 900}}], [], 20.8, 1_005_000)
+        text = "\n".join(scratch.render_ledger_diff(scratch.ledger_diff(old, new)))
+        self.assertIn("+22.5 GB  Other Application Support", text)
+        self.assertIn("biggest inside it now: BigApp 22.9 GB, Other 0.9 GB", text)
+        later = scratch.ledger_entry([{"name": "Other Application Support", "mb": 31000,
+                                       "parts": {"BigApp": 29000, "Other": 950, "New": 400}}], [], 15.0, 1_009_000)
+        d = scratch.ledger_diff(new, later)
+        self.assertEqual(d["inside"]["Other Application Support"]["grew"], [("BigApp", 5500), ("New", 400)])
+        text = "\n".join(scratch.render_ledger_diff(d))
+        self.assertIn("inside it: BigApp +5.4 GB, New +0.4 GB", text)
+        self.assertNotIn("biggest inside it now", text)
+
     def test_guard_apps_lists_every_app_that_guards_a_cache(self):
         self.assertLessEqual({"Google Chrome", "Claude", "ChatGPT", "Codex", "Dropbox"}, scratch.guard_apps())
 
