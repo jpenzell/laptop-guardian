@@ -2692,14 +2692,16 @@ def cloud_folders() -> list:
     return out
 
 
-def second_copy_places(homes: dict, vols: list, free_gb, clouds: list = None) -> list:
-    """Where a second copy could go right now: other drives, then cloud folders that leave this
-    Mac at least 10 GB free while the copy uploads. [{id (a path), label}]"""
+def second_copy_places(homes: dict, vols: list, free_gb, clouds: list = None, floor_gb: float = 20) -> list:
+    """Where a second copy could go right now: other drives, then cloud folders, but only when
+    the copy leaves this Mac above Guardian's own disk floor while it uploads (the first real
+    Mac: 32 GB of archives, 44 GB free; a copy into Dropbox would have left 12).
+    [{id (a path), label}]"""
     need_mb = sum(r["mb"] for r in homes.get("reachable") or [])
     out = [{"id": v["path"], "label": f"{v['name']} ({v['free_mb'] / 1024:.0f} GB free)", "name": v["name"]}
            for v in vols if v["name"] != homes.get("drive") and v["free_mb"] >= need_mb]
     for c in (cloud_folders() if clouds is None else clouds):
-        if free_gb is not None and free_gb * 1024 - need_mb >= 10 * 1024:
+        if free_gb is not None and free_gb * 1024 - need_mb >= floor_gb * 1024:
             out.append({"id": c["path"], "name": c["name"],
                         "label": f"{c['name']} (it uploads from this Mac; make it online-only afterwards)"})
     return out
@@ -4333,14 +4335,15 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
         menu["homes"] = homes
         to = req.get("to") or req.get("thread")      # the dialog's picker hands the drive over as "thread"
         vols = archive.volumes()
-        places = second_copy_places(homes, vols, sample_system().get("disk_free_gb"), menu.get("clouds"))
+        places = second_copy_places(homes, vols, sample_system().get("disk_free_gb"), menu.get("clouds"),
+                                    cfg["disk_floor_gb"])
         if not homes["single"]:
             say("Every archived folder already has a second copy.")
         elif not homes["reachable"]:
             say(f"Connect {homes['drive']} first: the archives have to be read from it. Then click this again.", ok=False)
         elif not places:
-            say("Nowhere to put a second copy right now. Plug in a second drive (or sign in to Dropbox on this "
-                "Mac), then click this again.", ok=False)
+            say("Nowhere to put a second copy right now: plug in a second drive, then click this again. (A cloud "
+                "folder is offered only when the copy would leave this Mac above its disk floor.)", ok=False)
         elif not to or to not in {p["id"] for p in places}:
             show_dialog("second-copy.json", second_copy_dialog(homes, places), "A second copy of your archives")
             say("Pick where the second copy goes.")
@@ -4668,7 +4671,14 @@ def diary_files(current: Path, hours: float) -> list:
             continue
         y, mo = int(m.group(1)), int(m.group(2))
         first_of_next = datetime(y + (mo == 12), mo % 12 + 1, 1)
-        if first_of_next >= cutoff:
+        # Also by the file's own date: 1.0.0 rolled a whole long-lived diary over under the month
+        # of its FIRST line, so "events-2026-11" on the first real Mac holds 1-7 December too, and
+        # a 24-hour reader that went by the name alone saw 6 samples of a day that had 1,300.
+        try:
+            touched = datetime.fromtimestamp((current.parent / n).stat().st_mtime)
+        except OSError:
+            touched = None
+        if first_of_next >= cutoff or (touched is not None and touched >= cutoff):
             out.append(current.parent / n)
     if current.exists():
         out.append(current)
@@ -4729,12 +4739,68 @@ def _first_record_month(path: Path):
     return None
 
 
+def _line_month(line: str):
+    """YYYY-MM of one diary line (JSON event or tab-separated sample), or None."""
+    try:
+        if line.startswith("{"):
+            m = re.search(r'"ts": ?"(\d{4}-\d{2})-', line[:200]) or re.search(r'"ts": ?"(\d{4}-\d{2})-', line)
+            return m.group(1) if m else None
+        head = line[:7]
+        return head if re.fullmatch(r"\d{4}-\d{2}", head) else None
+    except Exception:
+        return None
+
+
+def _split_by_month(path: Path, this_month: str) -> list:
+    """Move every line dated before this month into its own month's archive; lines of this month
+    (and lines with no date) stay. One pass, written to temporary files first. The helper appends
+    to the live file, so the last step is quick: lines that arrived meanwhile are carried over."""
+    size0 = path.stat().st_size
+    outs, keep_path = {}, path.with_name(path.name + ".keep")
+    kept = moved = 0
+    header = None
+    try:
+        with path.open() as src, keep_path.open("w") as keep:
+            for line in src:
+                if line.startswith("ts\t"):
+                    header = line
+                    keep.write(line)
+                    continue
+                month = _line_month(line)
+                if month is None or month >= this_month:
+                    keep.write(line)
+                    kept += 1
+                    continue
+                f = outs.get(month)
+                if f is None:
+                    target = path.with_name(f"{path.stem}-{month}{path.suffix}")
+                    fresh = not target.exists()
+                    f = outs[month] = target.open("a")
+                    if fresh and header:
+                        f.write(header)
+                f.write(line)
+                moved += 1
+    finally:
+        for f in outs.values():
+            f.close()
+    if not moved:
+        keep_path.unlink()
+        return []
+    with path.open() as src:               # whatever was appended while we worked
+        src.seek(size0)
+        tail = src.read()
+    if tail:
+        with keep_path.open("a") as keep:
+            keep.write(tail)
+    os.replace(keep_path, path)
+    return [path.with_name(f"{path.stem}-{m}{path.suffix}") for m in sorted(outs)]
+
+
 def rotate_diary(now: datetime = None, cfg: dict = None) -> list:
     """Roll events.jsonl and samples.tsv over to monthly archives and drop archives older than
-    `diary.keep_months`. Done when a file's first entry is from an earlier month than today,
-    or when it has passed `diary.max_mb`. Returns the archive paths written. Both diary
-    files are appended to by the helper; a rename is atomic, so at worst one line lands in
-    the new file with the old month's date, which every reader tolerates."""
+    `diary.keep_months`. Each line goes to the archive of ITS month, so this month's lines stay in
+    the live file even the first time a long-lived diary is rolled. A file that has passed
+    `diary.max_mb` within one month rolls over whole, under the month and the time."""
     now = now or datetime.now()
     dcfg = (cfg or {}).get("diary") or DEFAULT_CONFIG["diary"]
     this_month = now.strftime("%Y-%m")
@@ -4742,27 +4808,14 @@ def rotate_diary(now: datetime = None, cfg: dict = None) -> list:
     for path in (EVENTS_PATH, SAMPLES_PATH):
         if not path.exists():
             continue
-        first = _first_record_month(path)
         try:
-            size_mb = path.stat().st_size / 1e6
-        except OSError:
-            continue
-        if first and first < this_month:
-            target = path.with_name(f"{path.stem}-{first}{path.suffix}")
-        elif size_mb >= dcfg["max_mb"]:
-            target = path.with_name(f"{path.stem}-{this_month}-{now:%H%M}{path.suffix}")
-        else:
-            continue
-        try:
-            if target.exists():          # a second rollover into the same month: append
-                with target.open("a") as out, path.open() as src:
-                    for line in src:
-                        if not line.startswith("ts\t"):
-                            out.write(line)
-                path.unlink()
-            else:
+            first = _first_record_month(path)
+            if first and first < this_month:
+                written += _split_by_month(path, this_month)
+            if path.exists() and path.stat().st_size / 1e6 >= dcfg["max_mb"]:
+                target = path.with_name(f"{path.stem}-{this_month}-{now:%H%M}{path.suffix}")
                 os.replace(path, target)
-            written.append(target)
+                written.append(target)
         except OSError as e:
             log_event("error", error=repr(e), job="diary-rotate")
     _header_checked.discard(str(SAMPLES_PATH))

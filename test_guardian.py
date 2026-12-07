@@ -1662,6 +1662,9 @@ class ArchiveTests(unittest.TestCase):
         cloud = self.tmp / "Dropbox"
         cloud.mkdir()
         menu["clouds"] = [{"name": "Dropbox", "path": str(cloud)}]
+        saved_sample = g.sample_system
+        g.sample_system = lambda: {"disk_free_gb": 100.0}       # whatever disk the tests run on
+        self.addCleanup(setattr, g, "sample_system", saved_sample)
         g.handle_request({"action": "second_copy", "ts": g.time.time()}, self.cfg, menu)
         spec = json.loads((g.LOG_DIR / "second-copy.json").read_text())
         self.assertEqual([i["id"] for i in spec["choices"]["items"]], [str(cloud)])
@@ -3116,8 +3119,14 @@ class DiaryRotationTests(unittest.TestCase):
         written = g.rotate_diary(now)
         self.assertEqual(sorted(p.name for p in written), ["events-2026-11.jsonl", "samples-2026-11.tsv"])
         fresh = [json.loads(l) for l in g.EVENTS_PATH.read_text().splitlines()]
-        self.assertEqual([e["kind"] for e in fresh], ["diary"], "the live file starts fresh, with the rollover noted")
-        self.assertEqual(len((self.tmp / "events-2026-11.jsonl").read_text().splitlines()), 3)
+        self.assertEqual([(e["kind"], e["ts"][:10]) for e in fresh if e["kind"] != "diary"], [("decision", "2026-12-01")],
+                         "this month's lines stay in the live file; only November moves")
+        self.assertEqual([e["kind"] for e in fresh][-1], "diary", "the rollover is noted")
+        self.assertEqual(len((self.tmp / "events-2026-11.jsonl").read_text().splitlines()), 2)
+        nov = (self.tmp / "samples-2026-11.tsv").read_text().splitlines()
+        self.assertEqual((nov[0], len(nov)), (g.SAMPLES_HEADER, 3), "the samples archive carries the column names")
+        live = g.SAMPLES_PATH.read_text().splitlines()
+        self.assertEqual((live[0], len(live)), (g.SAMPLES_HEADER, 2))
         self.write(g.datetime(2026, 12, 2, 8, 30))
         # a reader whose window reaches into November sees both files, oldest first
         saved_dt = g.datetime
@@ -3131,6 +3140,8 @@ class DiaryRotationTests(unittest.TestCase):
             self.assertEqual([e["ts"][:10] for e in ev], ["2026-11-29", "2026-11-30", "2026-12-01", "2026-12-02"])
             self.assertEqual([e["ts"][:10] for e in g.read_events(2) if e["kind"] != "diary"], ["2026-12-02"],
                              "a short window reads only today")
+            self.assertEqual([e["ts"][:10] for e in g.read_events(33) if e["kind"] != "diary"],
+                             ["2026-12-01", "2026-12-02"], "yesterday is in the live file, where a day's report looks")
             rows = g.read_samples(24 * 5)
             self.assertEqual(len(rows), 4)
             self.assertTrue(all(not r[0].startswith("ts") for r in rows), "headers are never rows")
@@ -3140,7 +3151,36 @@ class DiaryRotationTests(unittest.TestCase):
         # a second rollover into the same month appends rather than overwriting
         g.EVENTS_PATH.write_text(json.dumps({"ts": "2026-11-15T10:00:00", "kind": "x"}) + "\n")
         g.rotate_diary(now)
-        self.assertEqual(len((self.tmp / "events-2026-11.jsonl").read_text().splitlines()), 4)
+        self.assertEqual(len((self.tmp / "events-2026-11.jsonl").read_text().splitlines()), 3)
+
+    def test_an_archive_that_1_0_0_filled_with_this_month_is_still_read(self):
+        # 1.0.0 renamed the whole diary under the month of its first line. On the first real Mac
+        # that put 1-7 December into "events-2026-11", and the day's report then saw 6 samples.
+        now = g.datetime(2026, 12, 7, 11, 37)
+        arch = self.tmp / "events-2026-11.jsonl"
+        arch.write_text("".join(json.dumps({"ts": ts, "kind": "start"}) + "\n"
+                                for ts in ("2026-11-20T10:00:00", "2026-12-06T18:00:00", "2026-12-07T11:34:57")))
+        sarch = self.tmp / "samples-2026-11.tsv"
+        sarch.write_text(g.SAMPLES_HEADER + "\n" + "".join(
+            "\t".join([ts, "2", "30", "0", "0", "1", "44", "", "", "", ""]) + "\n"
+            for ts in ("2026-11-20T10:00:00", "2026-12-07T09:00:00", "2026-12-07T11:00:00")))
+        stamp = now.timestamp()
+        os.utime(arch, (stamp, stamp))
+        os.utime(sarch, (stamp, stamp))
+        saved_dt = g.datetime
+        class FixedNow(g.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now
+        g.datetime = FixedNow
+        try:
+            self.assertEqual([e["ts"] for e in g.read_events(24)], ["2026-12-06T18:00:00", "2026-12-07T11:34:57"])
+            self.assertEqual(len(g.read_samples(24)), 2)
+            old = (now - g.timedelta(days=40)).timestamp()
+            os.utime(arch, (old, old))
+            self.assertEqual(g.read_events(24), [], "an archive nobody has touched for weeks is not opened for a day's report")
+        finally:
+            g.datetime = saved_dt
 
     def test_size_cap_and_pruning(self):
         now = g.datetime(2026, 12, 2, 9, 0)
@@ -3489,8 +3529,8 @@ class FreeSpaceTests(unittest.TestCase):
         homes["reachable"] = [{"mb": 2500}, {"mb": 2500}]
         places = g.second_copy_places(homes, vols, 40.0, clouds=[{"name": "Dropbox", "path": "/Users/x/Dropbox"}])
         self.assertEqual([p["id"] for p in places], ["/Volumes/Backup2", "/Users/x/Dropbox"])
-        self.assertEqual([p["id"] for p in g.second_copy_places(homes, vols, 12.0, clouds=[{"name": "Dropbox", "path": "/d"}])],
-                         ["/Volumes/Backup2"], "a cloud folder is not offered when the copy would leave under 10 GB free")
+        self.assertEqual([p["id"] for p in g.second_copy_places(homes, vols, 24.0, clouds=[{"name": "Dropbox", "path": "/d"}])],
+                         ["/Volumes/Backup2"], "a cloud folder is not offered when the copy would leave less than the disk floor")
         small = [dict(vols[1], free_mb=1000)]
         self.assertEqual(g.second_copy_places(homes, small, 12.0, clouds=[]), [], "a drive without room is not offered")
         spec = g.second_copy_dialog(homes, places)
