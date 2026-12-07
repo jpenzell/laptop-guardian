@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-13]
+        os: [macos-latest, macos-15, macos-15-intel]
     steps:
       - uses: actions/checkout@v4
       - name: What is this machine
