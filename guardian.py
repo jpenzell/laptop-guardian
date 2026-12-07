@@ -63,6 +63,12 @@ MENU_PLIST = HOME / "Library" / "LaunchAgents" / f"{MENU_LABEL}.plist"
 # A pointer in the Mac's main Applications folder, so Guardian is where people look for apps
 # (Finder's Applications, Launchpad, Spotlight). The app itself stays in the home folder.
 APPS_LINK = Path("/Applications/Guardian.app")
+# A Guardian that was downloaded as an app (not cloned) keeps its helper code here: the app
+# copies it out of itself on first launch, so the helper keeps working wherever the app is moved.
+APP_SUPPORT = HOME / "Library" / "Application Support" / "Guardian"
+CODE_DIR = APP_SUPPORT / "code"
+GITHUB_REPO = "jpenzell/laptop-guardian"
+HELPER_FILES = ("guardian.py", "scratch.py", "archive.py", "guardian_mcp.py", "LICENSE")
 
 
 def own_name() -> str:
@@ -4564,7 +4570,9 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
         def job(cfg=cfg):
             lines = []
             rec = update_apply(cfg, Path(__file__), tests=True, restart="kickstart", say=lines.append)
-            if rec.get("pull") and rec["pull"].get("ok") and not rec.get("reverted"):
+            if is_app_install():
+                say(lines[-1] if lines else "Nothing to update.")
+            elif rec.get("pull") and rec["pull"].get("ok") and not rec.get("reverted"):
                 say(f"Updated to {rec['pull']['to']}; the helper is restarting.")
             else:
                 say(lines[-1] if lines else "Nothing to update.", ok=bool(rec.get("check", {}).get("behind") == 0))
@@ -5663,7 +5671,36 @@ def version_string(repo: Path = None) -> str:
     return f"guardian {VERSION}{tail}"
 
 
+def is_app_install(repo: Path = None) -> bool:
+    """True when this copy came out of a downloaded Guardian.app (no git clone behind it)."""
+    repo = repo or repo_dir()
+    return not (repo / ".git").exists() and (repo / "VERSION").is_file()
+
+
+def release_check(timeout: int = 20, fetch=None) -> dict:
+    """For a downloaded app: is a newer release published? One request to GitHub's public API
+    (no account, nothing about this Mac is sent beyond the request itself)."""
+    out = {"behind": None, "ahead": 0, "remote": None, "fetched": False, "error": None, "url": None}
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+    try:
+        if fetch is None:
+            import urllib.request
+            req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "guardian"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.loads(r.read().decode())
+        else:
+            data = fetch(url)
+        tag = str(data.get("tag_name") or "")
+        out.update(fetched=True, remote=tag, url=data.get("html_url"),
+                   behind=1 if version_tuple(tag) > version_tuple(VERSION) else 0)
+    except Exception as e:
+        out["error"] = f"could not reach GitHub ({type(e).__name__})"
+    return out
+
+
 def update_check(repo: Path = None, fetch: bool = True, timeout: int = 30) -> dict:
+    if is_app_install(repo):
+        return release_check(timeout=min(timeout, 20))
     """How far behind the published version this copy is. Fetches first (quietly, bounded);
     offline it answers from what the last fetch knew."""
     out = {"behind": None, "ahead": None, "remote": None, "fetched": False, "error": None}
@@ -5745,6 +5782,15 @@ def update_apply(cfg: dict, script: Path, force: bool = False, tests: bool = Tru
     if chk["behind"] is None:
         say(f"could not check for updates: {chk['error']}")
         return rec
+    if is_app_install():
+        if chk["behind"]:
+            if IS_MAC and chk.get("url"):
+                sh(["open", chk["url"]])
+            say(f"Guardian {chk['remote']} is out. Its download page is open: get Guardian.dmg, drag Guardian into "
+                "Applications (replace the old one) and open it. It updates its helper by itself.")
+        else:
+            say(f"guardian {VERSION} is the newest version.")
+        return rec
     if chk["behind"] == 0:
         say(f"{version_string()} is the newest version.")
         return rec
@@ -5779,6 +5825,60 @@ def update_apply(cfg: dict, script: Path, force: bool = False, tests: bool = Tru
         else:
             rec["restarted"] = "kickstart"
             sh(["launchctl", "kickstart", "-k", f"{launchctl_domain()}/{LABEL}"])
+    return rec
+
+
+# --------------------------------------------------------------------------
+# Setup from a downloaded app: no Terminal, no git
+# --------------------------------------------------------------------------
+
+def setup_from_app(resources: Path, app: Path, autopilot: str = "keep", say=print, launchd=None) -> dict:
+    """What Guardian.app runs on its first launch (and after it has been replaced by a newer
+    one): copy the helper code out of the app into Application Support, install the helper as a
+    login agent from there, make the app itself start at login, and set the mode the owner
+    chose. Safe to run again; it never touches the diary or the settings beyond the mode."""
+    resources, app = Path(resources), Path(app)
+    rec = {"ok": False, "version": VERSION, "code": str(CODE_DIR), "why": ""}
+    missing = [n for n in HELPER_FILES if not (resources / n).is_file()]
+    if missing:
+        rec["why"] = f"the app is incomplete: {', '.join(missing)} missing from {resources}"
+        say(rec["why"])
+        return rec
+    APP_SUPPORT.mkdir(parents=True, exist_ok=True)
+    fresh = APP_SUPPORT / "code.new"
+    if fresh.exists():
+        shutil.rmtree(fresh)
+    fresh.mkdir()
+    for n in HELPER_FILES:
+        shutil.copy2(resources / n, fresh / n)
+    if (resources / "chrome-extension").is_dir():
+        shutil.copytree(resources / "chrome-extension", fresh / "chrome-extension")
+    (fresh / "VERSION").write_text(VERSION + "\n")
+    old = APP_SUPPORT / "code.old"
+    if old.exists():
+        shutil.rmtree(old)
+    if CODE_DIR.exists():
+        os.replace(CODE_DIR, old)
+    os.replace(fresh, CODE_DIR)
+    shutil.rmtree(old, ignore_errors=True)
+    say(f"helper code {VERSION} is in {CODE_DIR}")
+    if autopilot == "on":
+        apply_config_change({"mode": "act", "autopilot": True, "ai": {"auto_apply_tuning": True}}, "setup: autopilot on")
+    elif autopilot == "off":
+        apply_config_change({"mode": "nudge", "autopilot": False, "ai": {"auto_apply_tuning": False}}, "setup: only tell me")
+    def real_launchd():
+        install(load_config(), CODE_DIR / "guardian.py")
+        # the app the owner opened is the one that should start at login, wherever they put it
+        sh(["launchctl", "bootout", launchctl_domain(), str(MENU_PLIST)])
+        MENU_PLIST.parent.mkdir(parents=True, exist_ok=True)
+        MENU_PLIST.write_text(menu_plist_text(app))
+    # `launchd` is a stand-in for tests: they must never load or unload the real login agent
+    if launchd is not None:
+        launchd()
+    elif IS_MAC:
+        real_launchd()
+    rec["ok"] = True
+    log_event("setup", version=VERSION, app=str(app), autopilot=autopilot)
     return rec
 
 
@@ -6521,6 +6621,10 @@ def main(argv=None):
     p.add_argument("state", nargs="?", choices=["install", "uninstall", "status"], default="status")
     p.add_argument("--client", choices=["all", "claude-desktop", "claude-code", "codex"], default="all")
     p.add_argument("--dry-run", action="store_true", help="show what would be written")
+    p = sub.add_parser("setup", help=argparse.SUPPRESS)        # run by Guardian.app, not by hand
+    p.add_argument("--from-app", required=True, metavar="RESOURCES")
+    p.add_argument("--app", required=True)
+    p.add_argument("--autopilot", choices=["on", "off", "keep"], default="keep")
     p = sub.add_parser("mirror", help="on | off | now | status: a status page for this Mac in your Dropbox, so every Mac's Guardian can be checked from anywhere")
     p.add_argument("state", nargs="?", choices=["on", "off", "now", "status"], default="status")
     p.add_argument("--folder", help="a synced folder to write into (default: Dropbox/Guardian Status)")
@@ -6588,6 +6692,9 @@ def main(argv=None):
         mcp_cmd(args, script)
     elif args.cmd == "mirror":
         mirror_cmd(cfg, args)
+    elif args.cmd == "setup":
+        rec = setup_from_app(Path(args.from_app), Path(args.app), args.autopilot)
+        sys.exit(0 if rec["ok"] else 1)
     elif args.cmd == "install":
         install(cfg, script)
     elif args.cmd == "uninstall":

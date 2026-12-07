@@ -467,6 +467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         status.menu = menu
         item = status
         askNotificationPermission()
+        setUpFromBundleIfNeeded()
         reload()
         let t = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.reload() }
         t.tolerance = 1.5
@@ -755,6 +756,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.attributedTitle = NSAttributedString(string: "")
         }
         button.toolTip = l.tip
+    }
+
+    // MARK: first run of a downloaded app
+    // A Guardian that was downloaded carries its helper inside (Resources/helper). The first
+    // time it is opened, and again after a newer app has replaced it, it asks the helper to copy
+    // itself to ~/Library/Application Support/Guardian and install from there. An app built
+    // from a git clone has no helper inside and skips all of this.
+
+    func setUpFromBundleIfNeeded() {
+        guard let res = Bundle.main.resourceURL else { return }
+        let helperDir = res.appendingPathComponent("helper", isDirectory: true)
+        let script = helperDir.appendingPathComponent("guardian.py")
+        guard fm.fileExists(atPath: script.path) else { return }
+        let bundled = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        let marker = home.appendingPathComponent("Library/Application Support/Guardian/code/VERSION")
+        let installed = ((try? String(contentsOf: marker, encoding: .utf8)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let agent = home.appendingPathComponent("Library/LaunchAgents/\(helperLabel).plist")
+        let agentText = (try? String(contentsOf: agent, encoding: .utf8)) ?? ""
+        // a helper installed from a git clone belongs to whoever cloned it: leave it alone
+        if !agentText.isEmpty && !agentText.contains("Application Support/Guardian/code") { return }
+        if installed == bundled && !agentText.isEmpty { return }
+        var autopilot = "keep"
+        if installed.isEmpty {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Welcome to Guardian"
+            alert.informativeText = "Guardian watches this Mac's memory and disk and keeps it usable under heavy AI and "
+                + "browser work. It lives in the menu bar as a small shield.\n\nShould it fix safe things on its own "
+                + "(close abandoned helpers, clear rebuildable caches, refresh a bloated AI app while it is idle), "
+                + "or only tell you? You can change this in the shield's Settings at any time."
+            alert.addButton(withTitle: "Fix safe things on its own")
+            alert.addButton(withTitle: "Only tell me")
+            autopilot = alert.runModal() == .alertFirstButtonReturn ? "on" : "off"
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        p.arguments = [script.path, "setup", "--from-app", helperDir.path, "--app", Bundle.main.bundlePath,
+                       "--autopilot", autopilot]
+        p.terminationHandler = { [weak self] proc in
+            DispatchQueue.main.async {
+                guard let me = self else { return }
+                if proc.terminationStatus == 0 {
+                    me.sentNote = "Guardian is set up. Its helper is starting."
+                } else {
+                    me.sentNote = "Setup did not finish. Guardian needs Apple's Command Line Tools: macOS offers to install them; open Guardian again afterwards."
+                }
+                me.sentAt = Date().timeIntervalSince1970
+                for delay in [3.0, 10.0, 30.0] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.reload() }
+                }
+            }
+        }
+        do {
+            try p.run()
+            sentNote = "Setting Guardian up..."
+            sentAt = Date().timeIntervalSince1970
+        } catch {
+            sentNote = "Could not start setup: \(error.localizedDescription)"
+            sentAt = Date().timeIntervalSince1970
+        }
     }
 
     // MARK: notifications

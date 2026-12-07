@@ -1,0 +1,82 @@
+name: Release
+
+# Builds the downloadable Guardian.dmg and publishes it as a GitHub release.
+# Runs when the branch `release` is pushed (the release is tagged v<VERSION from guardian.py>),
+# or by hand from the Actions page. With the five signing secrets set (docs/SIGNING.md) the
+# app and the disk image are signed with the Developer ID and notarized by Apple; without
+# them the build is signed ad hoc and macOS will warn the person who downloads it.
+
+on:
+  push:
+    branches: [release]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  dmg:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tests
+        run: |
+          /usr/bin/python3 test_guardian.py
+          /usr/bin/python3 test_scratch.py
+          /usr/bin/python3 test_archive.py
+          /usr/bin/python3 test_mcp.py
+      - name: Signing certificate
+        id: cert
+        env:
+          CERT_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          if [ -z "$CERT_P12" ]; then echo "signed=no" >> "$GITHUB_OUTPUT"; echo "No certificate: an ad hoc build."; exit 0; fi
+          KEYCHAIN="$RUNNER_TEMP/guardian.keychain-db"
+          KEYPASS="$(uuidgen)"
+          security create-keychain -p "$KEYPASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYPASS" "$KEYCHAIN"
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYPASS" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)"
+          [ -n "$IDENTITY" ] || { echo "The certificate holds no Developer ID Application identity." >&2; exit 1; }
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+          echo "signed=yes" >> "$GITHUB_OUTPUT"
+      - name: Build the app (Apple silicon and Intel, helper inside)
+        env:
+          GUARDIAN_BUNDLE: "1"
+          GUARDIAN_ARCHS: "arm64 x86_64"
+          GUARDIAN_MACOS_MIN: "12.0"
+          GUARDIAN_SIGN_IDENTITY: ${{ steps.cert.outputs.identity }}
+          GUARDIAN_NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          GUARDIAN_NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          GUARDIAN_NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: |
+          bash menubar/build.sh
+          bash menubar/package.sh
+          lipo -archs menubar/build/Guardian.app/Contents/MacOS/Guardian
+          codesign -dv menubar/build/Guardian.app 2>&1 | head -6
+          if [ "${{ steps.cert.outputs.signed }}" = "yes" ]; then spctl -a -vv -t install menubar/build/Guardian.dmg; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Guardian.dmg
+          path: menubar/build/Guardian.dmg
+      - name: Publish the release
+        if: github.ref == 'refs/heads/release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' guardian.py | head -1)"
+          NOTE="Download Guardian.dmg, open it, drag Guardian into Applications, and open Guardian."
+          if [ "${{ steps.cert.outputs.signed }}" != "yes" ]; then
+            NOTE="$NOTE This build is not signed by a registered developer: the first time, macOS will refuse to open it. Go to System Settings > Privacy & Security and click Open Anyway."
+          fi
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            gh release upload "v$VERSION" menubar/build/Guardian.dmg --clobber
+          else
+            gh release create "v$VERSION" menubar/build/Guardian.dmg --target "$GITHUB_SHA" --title "Guardian $VERSION" --notes "$NOTE See CHANGELOG.md for what changed."
+          fi

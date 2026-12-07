@@ -43,3 +43,56 @@ jobs:
           /usr/bin/python3 guardian.py doctor || true
           /usr/bin/python3 guardian.py status -n 8
           /usr/bin/python3 guardian.py scratch | head -30
+      - name: The downloadable app (helper inside, both chips) and its disk image
+        env:
+          GUARDIAN_BUNDLE: "1"
+          GUARDIAN_ARCHS: "arm64 x86_64"
+          GUARDIAN_MACOS_MIN: "12.0"
+        run: |
+          bash menubar/build.sh
+          bash menubar/package.sh
+          APP=menubar/build/Guardian.app
+          lipo -archs "$APP/Contents/MacOS/Guardian"
+          ls "$APP/Contents/Resources/helper" "$APP/Contents/Resources/helper/chrome-extension"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist"
+          codesign --verify --strict "$APP"
+          "$APP/Contents/MacOS/Guardian" --menu /dev/null | head -5
+      - name: Install from the app as a stranger would, on this machine
+        run: |
+          set -x
+          hdiutil attach menubar/build/Guardian.dmg -nobrowse -mountpoint /tmp/guardian-dmg
+          ls -la /tmp/guardian-dmg
+          cp -R /tmp/guardian-dmg/Guardian.app /Applications/Guardian.app
+          hdiutil detach /tmp/guardian-dmg
+          APP=/Applications/Guardian.app
+          # what the app does on its first launch, after the owner picks "Only tell me"
+          /usr/bin/python3 "$APP/Contents/Resources/helper/guardian.py" setup \
+            --from-app "$APP/Contents/Resources/helper" --app "$APP" --autopilot off
+          CODE="$HOME/Library/Application Support/Guardian/code"
+          ls "$CODE"; cat "$CODE/VERSION"
+          launchctl list local.guardian
+          grep -c "Application Support/Guardian/code/guardian.py" "$HOME/Library/LaunchAgents/local.guardian.plist"
+          grep -c "/Applications/Guardian.app/Contents/MacOS/Guardian" "$HOME/Library/LaunchAgents/local.guardian.menu.plist"
+          # the helper is running from the copied code and writes its state within a minute
+          for i in $(seq 1 30); do [ -f "$HOME/Library/Logs/guardian/state.json" ] && break; sleep 3; done
+          /usr/bin/python3 -c "import json,os; s=json.load(open(os.path.expanduser('~/Library/Logs/guardian/state.json'))); print(s['version'], s['headline'], s['code']); assert 'Application Support/Guardian/code' in s['code']; assert [e['id'] for e in s['menu_extra']][:1] == ['update_check']"
+          "$APP/Contents/MacOS/Guardian" --menu | head -40
+          /usr/bin/python3 "$CODE/guardian.py" doctor || true
+          /usr/bin/python3 "$CODE/guardian.py" update --check
+          tail -5 "$HOME/Library/Logs/guardian/events.jsonl"
+          grep -c '"kind": "error"' "$HOME/Library/Logs/guardian/events.jsonl" || true
+      - name: The app itself starts, sets up nothing twice, and leaves when a second one is opened
+        run: |
+          set -x
+          open -g /Applications/Guardian.app
+          sleep 8
+          pgrep -lf "Guardian.app/Contents/MacOS/Guardian"
+          kill -USR1 "$(pgrep -f 'Guardian.app/Contents/MacOS/Guardian' | head -1)"; sleep 3
+          cat "$HOME/Library/Logs/guardian/menubar-check.txt" || true
+          /Applications/Guardian.app/Contents/MacOS/Guardian & sleep 6
+          test "$(pgrep -f 'Guardian.app/Contents/MacOS/Guardian' | wc -l | tr -d ' ')" = "1"
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'macos-latest'
+        with:
+          name: Guardian-unsigned.dmg
+          path: menubar/build/Guardian.dmg

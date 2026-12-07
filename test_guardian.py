@@ -37,7 +37,9 @@ SANDBOXED.update(
     STDOUT_LOG=SANDBOXED["LOG_DIR"] / "guardian.out.log",
     CLAUDE_DESKTOP_CONFIG=SANDBOXED["HOME"] / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json",
     CODEX_CONFIG=SANDBOXED["HOME"] / ".codex" / "config.toml",
-    APPS_LINK=SANDBOX / "Applications" / "Guardian.app")
+    APPS_LINK=SANDBOX / "Applications" / "Guardian.app",
+    APP_SUPPORT=SANDBOXED["HOME"] / "Library" / "Application Support" / "Guardian",
+    CODE_DIR=SANDBOXED["HOME"] / "Library" / "Application Support" / "Guardian" / "code")
 for _name, _path in SANDBOXED.items():
     assert isinstance(getattr(g, _name), g.Path), _name
     setattr(g, _name, _path)
@@ -3832,6 +3834,87 @@ class NoTerminalTests(unittest.TestCase):
         self.menu["mcp_status"] = lambda: {"clients": {"claude-desktop": "not configured"}}
         self.click("mcp_install")
         self.assertFalse(self.menu["last_action"]["ok"])
+
+
+class AppInstallTests(unittest.TestCase):
+    """A Guardian that was downloaded as an app: setup copies the helper out of it, and updates
+    are a newer app, found through GitHub's releases."""
+
+    def setUp(self):
+        self.tmp = g.Path(tempfile.mkdtemp(dir=SANDBOX))
+        self.saved = (g.APP_SUPPORT, g.CODE_DIR, g.LOG_DIR, g.EVENTS_PATH, g.CONFIG_DIR, g.CONFIG_PATH, g.CONFIG_HISTORY)
+        g.APP_SUPPORT = self.tmp / "support"
+        g.CODE_DIR = g.APP_SUPPORT / "code"
+        g.LOG_DIR, g.EVENTS_PATH = self.tmp, self.tmp / "events.jsonl"
+        g.CONFIG_DIR = self.tmp / "cfg"
+        g.CONFIG_PATH, g.CONFIG_HISTORY = g.CONFIG_DIR / "config.json", g.CONFIG_DIR / "config-history.jsonl"
+        self.res = self.tmp / "Guardian.app" / "Contents" / "Resources" / "helper"
+        self.res.mkdir(parents=True)
+        here = g.Path(g.__file__).resolve().parent
+        for n in g.HELPER_FILES:
+            shutil.copy2(here / n, self.res / n)
+        (self.res / "chrome-extension").mkdir()
+        (self.res / "chrome-extension" / "manifest.json").write_text("{}")
+        self.launched = []
+        # belt and braces: even a call that forgot the stand-in cannot reach launchd from a test
+        self.real_install, self.real_sh = g.install, g.sh
+        g.install = lambda cfg, script: self.launched.append("install")
+        g.sh = lambda cmd, timeout=10: (self.launched.append(cmd[0]) or "") if cmd and cmd[0] == "launchctl" else self.real_sh(cmd, timeout)
+
+    def tearDown(self):
+        g.APP_SUPPORT, g.CODE_DIR, g.LOG_DIR, g.EVENTS_PATH, g.CONFIG_DIR, g.CONFIG_PATH, g.CONFIG_HISTORY = self.saved
+        g.install, g.sh = self.real_install, self.real_sh
+
+    def test_setup_copies_the_helper_out_and_sets_the_mode(self):
+        said = []
+        rec = g.setup_from_app(self.res, self.tmp / "Guardian.app", "on", say=said.append, launchd=lambda: self.launched.append(1))
+        self.assertTrue(rec["ok"], said)
+        self.assertEqual(sorted(p.name for p in g.CODE_DIR.iterdir()),
+                         sorted(list(g.HELPER_FILES) + ["VERSION", "chrome-extension"]))
+        self.assertEqual((g.CODE_DIR / "VERSION").read_text().strip(), g.VERSION)
+        cfg = json.loads(g.CONFIG_PATH.read_text())
+        self.assertEqual((cfg["mode"], cfg["autopilot"]), ("act", True))
+        self.assertTrue(g.is_app_install(g.CODE_DIR))
+        self.assertFalse(g.is_app_install(g.Path(g.__file__).resolve().parent) and
+                         (g.Path(g.__file__).resolve().parent / ".git").exists(), "a git clone is not an app install")
+        # again, as after a newer app replaced the old one: settings are kept, code is replaced whole
+        (g.CODE_DIR / "leftover.py").write_text("old")
+        rec = g.setup_from_app(self.res, self.tmp / "Guardian.app", "keep", say=said.append, launchd=lambda: self.launched.append(1))
+        self.assertTrue(rec["ok"])
+        self.assertFalse((g.CODE_DIR / "leftover.py").exists())
+        self.assertEqual(json.loads(g.CONFIG_PATH.read_text())["mode"], "act", "keep leaves the mode alone")
+        self.assertEqual(self.launched, [1, 1], "the login agent is (re)installed each time, through the stand-in here")
+        self.assertFalse((g.APP_SUPPORT / "code.old").exists())
+        self.assertFalse((g.APP_SUPPORT / "code.new").exists())
+
+    def test_an_incomplete_app_changes_nothing(self):
+        (self.res / "scratch.py").unlink()
+        rec = g.setup_from_app(self.res, self.tmp / "Guardian.app", "on", say=lambda t: None, launchd=lambda: self.launched.append(1))
+        self.assertFalse(rec["ok"])
+        self.assertIn("scratch.py", rec["why"])
+        self.assertFalse(g.CODE_DIR.exists())
+        self.assertFalse(g.CONFIG_PATH.exists())
+
+    def test_the_copied_helper_runs_by_itself(self):
+        import subprocess
+        import sys
+        g.setup_from_app(self.res, self.tmp / "Guardian.app", "off", say=lambda t: None, launchd=lambda: self.launched.append(1))
+        home = self.tmp / "home"
+        home.mkdir()
+        r = subprocess.run([sys.executable, str(g.CODE_DIR / "guardian.py"), "--version"], capture_output=True, text=True,
+                           env=dict(os.environ, HOME=str(home)), cwd=str(home), timeout=60)
+        self.assertEqual(r.stdout.strip(), f"guardian {g.VERSION}", r.stderr[-300:])
+
+    def test_updates_for_an_app_install_come_from_releases(self):
+        newer = g.release_check(fetch=lambda url: {"tag_name": "v99.0.0", "html_url": "https://github.com/x/releases/tag/v99.0.0"})
+        self.assertEqual((newer["behind"], newer["remote"], newer["url"][-7:]), (1, "v99.0.0", "v99.0.0"))
+        same = g.release_check(fetch=lambda url: {"tag_name": "v" + g.VERSION, "html_url": "u"})
+        self.assertEqual(same["behind"], 0)
+        def offline(url):
+            raise OSError("no network")
+        down = g.release_check(fetch=offline)
+        self.assertIsNone(down["behind"])
+        self.assertIn("could not reach GitHub", down["error"])
 
 
 if __name__ == "__main__":
