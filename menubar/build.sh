@@ -71,17 +71,10 @@ rm -rf "$ICONSET"
 #    and GUARDIAN_NOTARY_PASSWORD, an app-specific password)
 if [ -n "${GUARDIAN_SIGN_IDENTITY:-}" ]; then
   codesign --force --options runtime --timestamp --sign "$GUARDIAN_SIGN_IDENTITY" "$APP"
-  NOTARY=()
-  if [ -n "${GUARDIAN_NOTARY_PROFILE:-}" ]; then
-    NOTARY=(--keychain-profile "$GUARDIAN_NOTARY_PROFILE")
-  elif [ -n "${GUARDIAN_NOTARY_APPLE_ID:-}" ]; then
-    NOTARY=(--apple-id "$GUARDIAN_NOTARY_APPLE_ID" --team-id "$GUARDIAN_NOTARY_TEAM_ID" --password "$GUARDIAN_NOTARY_PASSWORD")
-  fi
-  if [ "${#NOTARY[@]}" -gt 0 ]; then
+  if [ -n "${GUARDIAN_NOTARY_PROFILE:-}${GUARDIAN_NOTARY_APPLE_ID:-}" ]; then
     ZIP="$OUT/Guardian.zip"
     ditto -c -k --keepParent "$APP" "$ZIP"
-    xcrun notarytool submit "$ZIP" "${NOTARY[@]}" --wait
-    xcrun stapler staple "$APP"
+    bash notarize.sh "$ZIP" "$APP"
     rm -f "$ZIP"
   fi
   codesign --verify --strict "$APP"

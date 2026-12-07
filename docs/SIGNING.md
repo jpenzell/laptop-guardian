@@ -56,5 +56,7 @@ is a rehearsal: it builds the disk image and keeps it with the run without publi
 Without the secrets the build is unsigned, and a published one carries a note telling people
 about "Open Anyway".
 
-To check a downloaded copy: `spctl -a -vv -t install Guardian.dmg` should say
-"accepted, source=Notarized Developer ID".
+To check a downloaded copy:
+`spctl -a -vv -t open --context context:primary-signature Guardian.dmg` should say
+"accepted, source=Notarized Developer ID". The release run makes the same check on the app and
+on the disk image before it publishes, and prints Apple's reasons if Apple refuses a build.

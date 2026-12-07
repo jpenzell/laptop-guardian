@@ -20,15 +20,6 @@ hdiutil create -volname "Guardian" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >
 rm -rf "$STAGE"
 if [ -n "${GUARDIAN_SIGN_IDENTITY:-}" ]; then
   codesign --force --timestamp --sign "$GUARDIAN_SIGN_IDENTITY" "$DMG"
-  NOTARY=()
-  if [ -n "${GUARDIAN_NOTARY_PROFILE:-}" ]; then
-    NOTARY=(--keychain-profile "$GUARDIAN_NOTARY_PROFILE")
-  elif [ -n "${GUARDIAN_NOTARY_APPLE_ID:-}" ]; then
-    NOTARY=(--apple-id "$GUARDIAN_NOTARY_APPLE_ID" --team-id "$GUARDIAN_NOTARY_TEAM_ID" --password "$GUARDIAN_NOTARY_PASSWORD")
-  fi
-  if [ "${#NOTARY[@]}" -gt 0 ]; then
-    xcrun notarytool submit "$DMG" "${NOTARY[@]}" --wait
-    xcrun stapler staple "$DMG"
-  fi
+  bash notarize.sh "$DMG"
 fi
 echo "made $DMG ($(du -h "$DMG" | cut -f1))"

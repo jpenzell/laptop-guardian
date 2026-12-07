@@ -48,6 +48,12 @@ jobs:
           security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$CERT_PASSWORD" -T /usr/bin/codesign
           rm -f "$RUNNER_TEMP/cert.p12"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYPASS" "$KEYCHAIN" >/dev/null
+          # Apple's own intermediate certificates, in case this machine does not carry them:
+          # without the one the certificate was issued under, it counts as no identity at all.
+          for CA in DeveloperIDG2CA DeveloperIDCA; do
+            curl -fsSL "https://www.apple.com/certificateauthority/$CA.cer" -o "$RUNNER_TEMP/$CA.cer" \
+              && security import "$RUNNER_TEMP/$CA.cer" -k "$KEYCHAIN" >/dev/null 2>&1 || true
+          done
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)"
           [ -n "$IDENTITY" ] || { echo "The certificate holds no Developer ID Application identity." >&2; exit 1; }
@@ -67,7 +73,12 @@ jobs:
           bash menubar/package.sh
           lipo -archs menubar/build/Guardian.app/Contents/MacOS/Guardian
           codesign -dv menubar/build/Guardian.app 2>&1 | head -6
-          if [ "${{ steps.cert.outputs.signed }}" = "yes" ]; then spctl -a -vv -t install menubar/build/Guardian.dmg; fi
+          if [ "${{ steps.cert.outputs.signed }}" = "yes" ]; then
+            # what a stranger's Mac will decide: both must say "accepted, source=Notarized Developer ID"
+            spctl -a -vv -t exec menubar/build/Guardian.app
+            spctl -a -vv -t open --context context:primary-signature menubar/build/Guardian.dmg
+            xcrun stapler validate menubar/build/Guardian.dmg
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: Guardian.dmg
