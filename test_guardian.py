@@ -36,7 +36,8 @@ SANDBOXED.update(
     EVENTS_PATH=SANDBOXED["LOG_DIR"] / "events.jsonl", SAMPLES_PATH=SANDBOXED["LOG_DIR"] / "samples.tsv",
     STDOUT_LOG=SANDBOXED["LOG_DIR"] / "guardian.out.log",
     CLAUDE_DESKTOP_CONFIG=SANDBOXED["HOME"] / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json",
-    CODEX_CONFIG=SANDBOXED["HOME"] / ".codex" / "config.toml")
+    CODEX_CONFIG=SANDBOXED["HOME"] / ".codex" / "config.toml",
+    APPS_LINK=SANDBOX / "Applications" / "Guardian.app")
 for _name, _path in SANDBOXED.items():
     assert isinstance(getattr(g, _name), g.Path), _name
     setattr(g, _name, _path)
@@ -3754,6 +3755,83 @@ class MirrorTests(unittest.TestCase):
         named = dict(self.cfg, mirror={"enabled": True, "folder": str(self.tmp / "elsewhere"), "hours": 1})
         self.assertEqual(g.mirror_write(named), self.tmp / "elsewhere" / f"{g.HOSTNAME}.md")
         self.assertFalse(self.cfg["mirror"]["enabled"], "off until the owner turns it on")
+
+
+class NoTerminalTests(unittest.TestCase):
+    """What used to need Terminal is a click under "This Mac's Guardian"."""
+
+    def setUp(self):
+        self.cfg = g.load_config(g.Path("/nonexistent"))
+        self.tmp = g.Path(tempfile.mkdtemp(dir=SANDBOX))
+        self.saved = (g.LOG_DIR, g.EVENTS_PATH, g.HOME, g.CONFIG_DIR, g.CONFIG_PATH, g.CONFIG_HISTORY)
+        g.LOG_DIR, g.EVENTS_PATH = self.tmp, self.tmp / "events.jsonl"
+        g.HOME = self.tmp / "home"
+        g.HOME.mkdir()
+        g.CONFIG_DIR = self.tmp / "cfg"
+        g.CONFIG_PATH, g.CONFIG_HISTORY = g.CONFIG_DIR / "config.json", g.CONFIG_DIR / "config-history.jsonl"
+        self.menu = {"background": g.Background(), "dirty": False, "last_action": None}
+
+    def tearDown(self):
+        g.LOG_DIR, g.EVENTS_PATH, g.HOME, g.CONFIG_DIR, g.CONFIG_PATH, g.CONFIG_HISTORY = self.saved
+
+    def click(self, action, **args):
+        changed = g.handle_request(dict(args, action=action, ts=g.time.time()), self.cfg, self.menu)
+        if self.menu["background"].thread:
+            self.menu["background"].thread.join(10)
+        return changed
+
+    def test_the_list_the_app_draws(self):
+        extra = g.menu_extra(self.cfg)
+        self.assertEqual([e["id"] for e in extra], ["update_check", "set", "mcp_install", "doctor"])
+        mirror = extra[1]
+        self.assertEqual((mirror["args"], mirror["checked"]), ({"key": "mirror", "value": True}, False))
+        on = g.menu_extra(dict(self.cfg, mirror={"enabled": True}))[1]
+        self.assertEqual((on["args"]["value"], on["checked"]), (False, True), "a tick, and the click turns it off")
+        self.assertTrue(extra[2]["confirm"], "connecting other apps is asked first")
+        import inspect
+        handled = set(g.re.findall(r'action == "([a-z_]+)"', inspect.getsource(g.handle_request)))
+        self.assertEqual({e["id"] for e in extra} - handled, set())
+
+    def test_status_page_switch(self):
+        self.assertFalse(self.click("set", key="mirror", value=True), "no Dropbox on this Mac: refused, nothing saved")
+        self.assertIn("No Dropbox folder", self.menu["last_action"]["text"])
+        self.assertFalse(g.CONFIG_PATH.exists())
+        (g.HOME / "Dropbox").mkdir()
+        self.menu["mirrored"] = 123.0
+        self.assertTrue(self.click("set", key="mirror", value=True))
+        self.assertTrue(json.loads(g.CONFIG_PATH.read_text())["mirror"]["enabled"])
+        self.assertEqual(self.menu["mirrored"], 0.0, "written at the next look, not in an hour")
+        self.assertIn("Dropbox > Guardian Status", self.menu["last_action"]["text"])
+        self.assertTrue(self.click("set", key="mirror", value=False))
+        self.assertFalse(json.loads(g.CONFIG_PATH.read_text())["mirror"]["enabled"])
+
+    def test_check_for_updates_says_what_it_found(self):
+        saved = g.update_check
+        try:
+            g.update_check = lambda repo=None, fetch=True, timeout=30: {"behind": 0, "remote": "abc", "error": None}
+            self.click("update_check")
+            self.assertIn(f"Guardian {g.VERSION} is the newest version", self.menu["last_action"]["text"])
+            g.update_check = lambda repo=None, fetch=True, timeout=30: {"behind": 2, "remote": "def", "error": None}
+            self.click("update_check")
+            self.assertIn("2 new changes published", self.menu["last_action"]["text"])
+            self.assertEqual(self.menu["update"]["behind"], 2, "the Update row appears in the menu")
+            g.update_check = lambda repo=None, fetch=True, timeout=30: {"behind": None, "remote": None, "error": "offline"}
+            self.click("update_check")
+            self.assertFalse(self.menu["last_action"]["ok"])
+        finally:
+            g.update_check = saved
+
+    def test_connect_claude_and_chatgpt(self):
+        ran = []
+        self.menu["mcp_install"] = lambda: ran.append(1)
+        self.menu["mcp_status"] = lambda: {"clients": {"claude-desktop": "configured", "codex": "configured",
+                                                       "claude-code": "claude command not found"}}
+        self.click("mcp_install")
+        self.assertEqual(ran, [1])
+        self.assertIn("Connected: the Claude app, ChatGPT's Codex", self.menu["last_action"]["text"])
+        self.menu["mcp_status"] = lambda: {"clients": {"claude-desktop": "not configured"}}
+        self.click("mcp_install")
+        self.assertFalse(self.menu["last_action"]["ok"])
 
 
 if __name__ == "__main__":

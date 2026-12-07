@@ -44,7 +44,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -60,6 +60,9 @@ PLIST_PATH = HOME / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 MENU_LABEL = "local.guardian.menu"
 MENU_APP = HOME / "Applications" / "Guardian.app"
 MENU_PLIST = HOME / "Library" / "LaunchAgents" / f"{MENU_LABEL}.plist"
+# A pointer in the Mac's main Applications folder, so Guardian is where people look for apps
+# (Finder's Applications, Launchpad, Spotlight). The app itself stays in the home folder.
+APPS_LINK = Path("/Applications/Guardian.app")
 
 
 def own_name() -> str:
@@ -1324,7 +1327,7 @@ def menu_app_running() -> bool:
     its own name and icon, instead of osascript's "Script Editor"."""
     if not IS_MAC or not menu_installed():
         return False
-    return subprocess.run(["pgrep", "-f", str(MENU_APP / "Contents/MacOS/Guardian")],
+    return subprocess.run(["pgrep", "-f", "Guardian.app/Contents/MacOS/Guardian"],
                           capture_output=True).returncode == 0
 
 
@@ -4124,6 +4127,8 @@ def build_state(cfg: dict, snap: dict, menu: dict) -> dict:
         "update_behind": (menu.get("update") or {}).get("behind") or 0,
         "update_remote": (menu.get("update") or {}).get("remote"),
         "advanced": bool((cfg.get("menu") or {}).get("advanced")),
+        "code": str(Path(__file__).resolve()),
+        "menu_extra": menu_extra(cfg),
         "settings": {"mode": cfg["mode"], "notify": bool(cfg.get("notify", True)),
                      "notify_level": cfg.get("notify_level", "important"),
                      "refresh": dict(rcfg.get("apps") or {}),
@@ -4132,6 +4137,23 @@ def build_state(cfg: dict, snap: dict, menu: dict) -> dict:
                      "archive_offer": bool((cfg.get("archive") or {}).get("offer")),
                      "trim_auto": bool((cfg.get("trim") or {}).get("auto"))},
     }
+
+
+def menu_extra(cfg: dict) -> list:
+    """Entries the menu bar app lists under "This Mac's Guardian": everything that used to need
+    Terminal. The app draws whatever is here, so a new entry is a change to this list only.
+    checked: a tick in front. confirm: asked before the click is sent."""
+    mirror_on = bool((cfg.get("mirror") or {}).get("enabled"))
+    return [
+        {"id": "update_check", "label": "Check for updates", "args": {}},
+        {"id": "set", "label": "Keep a status page in Dropbox", "args": {"key": "mirror", "value": not mirror_on},
+         "checked": mirror_on},
+        {"id": "mcp_install", "label": "Connect Claude and ChatGPT to Guardian\u2026", "args": {},
+         "confirm": ("Guardian adds itself as a tool to the Claude app, Claude Code and ChatGPT's Codex on this Mac, "
+                     "so a chat can ask it how this Mac is doing and have it refresh, trim or pause. Nothing else "
+                     "in their settings is changed. Quit and reopen those apps afterwards.")},
+        {"id": "doctor", "label": "Run a check-up", "args": {}},
+    ]
 
 
 def write_state(state: dict):
@@ -4204,6 +4226,7 @@ MENU_SETTINGS = {
     "archive_offer": {True: {"archive": {"offer": True}}, False: {"archive": {"offer": False}}},
     "trim_auto": {True: {"trim": {"auto": True}}, False: {"trim": {"auto": False}}},
     "menu_advanced": {True: {"menu": {"advanced": True}}, False: {"menu": {"advanced": False}}},
+    "mirror": {True: {"mirror": {"enabled": True}}, False: {"mirror": {"enabled": False}}},
     # Basic mode's one switch for refreshes: every listed app by itself when idle and the owner is
     # away, or every listed app asks first. An app set to "never" stays never.
     "refresh_auto": {True: {"refresh": {"apps": {"ChatGPT": "auto", "Claude": "auto"}}},
@@ -4265,8 +4288,16 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
         if not changes:
             say("That setting is not one the menu can change.", ok=False)
             return False
+        if key == "mirror" and value is True and mirror_folder(deep_merge(cfg, changes)) is None:
+            say("No Dropbox folder was found on this Mac, so there is nowhere to keep the status page.", ok=False)
+            return False
         apply_config_change(changes, f"menu bar: {key}={value}")
-        say("Saved.")
+        if key == "mirror":
+            menu["mirrored"] = 0.0          # write it at the next look, not in an hour
+            say("The status page is on: Dropbox > Guardian Status. It is rewritten every hour." if value else
+                "The status page is off. The last one stays in Dropbox until you delete it.")
+        else:
+            say("Saved.")
         return True
     elif action == "refresh":
         app = req.get("app")
@@ -4507,6 +4538,28 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
     elif action == "report":
         _show_text("report-now.md", render_report(24), "Today's report")
         say("Opened today's report.")
+    elif action == "update_check":
+        def job():
+            chk = update_check(timeout=60)
+            menu["update"] = {"behind": chk["behind"], "remote": chk["remote"], "checked": time.time()}
+            if chk["behind"] is None:
+                say(f"Could not check for updates: {chk['error']}", ok=False)
+            elif chk["behind"] == 0:
+                say(f"Guardian {VERSION} is the newest version.")
+            else:
+                n = chk["behind"]
+                say(f"{n} new change{'s' if n != 1 else ''} published. Click \"Update Guardian\" at the top of this menu.")
+        later(job, "Checking for a newer version...")
+    elif action == "mcp_install":
+        def job():
+            ns = argparse.Namespace(state="install", client="all", dry_run=False)
+            (menu.get("mcp_install") or (lambda: _captured(lambda: mcp_cmd(ns, Path(__file__)))))()
+            st = (menu.get("mcp_status") or (lambda: mcp_status(Path(__file__))))()
+            names = {"claude-desktop": "the Claude app", "claude-code": "Claude Code", "codex": "ChatGPT's Codex"}
+            done = [names[c] for c, v in st["clients"].items() if v == "configured"]
+            say(("Connected: " + ", ".join(done) + ". Quit and reopen those apps, then ask one \"what does Guardian "
+                 "say about this Mac?\"") if done else "Could not connect any app. See Run a check-up.", ok=bool(done))
+        later(job, "Connecting Claude and ChatGPT to Guardian...")
     elif action == "update":
         def job(cfg=cfg):
             lines = []
@@ -4570,34 +4623,55 @@ def menu_cmd(args, script: Path):
         print(f"menu bar app: {'installed' if MENU_APP.exists() else 'not installed'} at {MENU_APP}; "
               f"{'running' if loaded else 'not running'}; starts at login: {MENU_PLIST.exists()}")
         return
-    sh(["launchctl", "bootout", launchctl_domain(), str(MENU_PLIST)])
     if args.state == "uninstall":
+        sh(["launchctl", "bootout", launchctl_domain(), str(MENU_PLIST)])
         for p in (MENU_PLIST,):
             if p.exists():
                 p.unlink()
         if MENU_APP.exists():
             shutil.rmtree(MENU_APP)
+        try:
+            if APPS_LINK.is_symlink() and os.readlink(APPS_LINK) == str(MENU_APP):
+                APPS_LINK.unlink()
+        except OSError:
+            pass
         print("menu bar app removed (the helper keeps running; `guardian.py uninstall` removes that)")
         return
+    # Build before touching the one that is running: if the build fails (a compiler this code
+    # has not met), the shield that works stays where it is and keeps working.
     r = subprocess.run(["bash", str(src / "build.sh")], capture_output=True, text=True)
     built = src / "build" / "Guardian.app"
     if r.returncode != 0 or not built.exists():
+        log_event("menu", action="install", result="build failed; the installed app was left as it is", ok=False,
+                  detail=(r.stdout + r.stderr)[-600:])
         print("could not build the menu bar app (it needs Apple's Command Line Tools: xcode-select --install)")
+        print("The shield that is installed now was left alone and keeps working.")
         print((r.stdout + r.stderr)[-1500:])
-        return
+        return False
+    sh(["launchctl", "bootout", launchctl_domain(), str(MENU_PLIST)])
     MENU_APP.parent.mkdir(parents=True, exist_ok=True)
     if MENU_APP.exists():
         shutil.rmtree(MENU_APP)
     shutil.copytree(built, MENU_APP, symlinks=True)
+    try:        # where people look for apps; never replaces something that is not our own pointer
+        if APPS_LINK.is_symlink() and os.readlink(APPS_LINK) != str(MENU_APP):
+            APPS_LINK.unlink()
+        if not APPS_LINK.exists() and not APPS_LINK.is_symlink() and os.access(APPS_LINK.parent, os.W_OK):
+            os.symlink(MENU_APP, APPS_LINK)
+    except OSError:
+        pass
     MENU_PLIST.parent.mkdir(parents=True, exist_ok=True)
     MENU_PLIST.write_text(menu_plist_text(MENU_APP))
     out = subprocess.run(["launchctl", "bootstrap", launchctl_domain(), str(MENU_PLIST)],
                          capture_output=True, text=True)
     if out.returncode != 0:
         print(f"launchctl bootstrap failed: {out.stderr.strip()}")
-        return
+        return False
     log_event("menu", action="install", result=str(MENU_APP), ok=True)
     print(f"installed {MENU_APP}: look for the shield in the menu bar; it starts at every login")
+    if APPS_LINK.is_symlink():
+        print("Guardian is also in your Applications folder: open it from there if the shield is ever gone.")
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -5692,9 +5766,10 @@ def update_apply(cfg: dict, script: Path, force: bool = False, tests: bool = Tru
     if IS_MAC and menu_installed():
         r = subprocess.run([sys.executable, str(script), "menu", "install"], capture_output=True, text=True,
                            timeout=600)
-        rec["menu"] = r.returncode == 0
-        say(("rebuilt the menu bar app" if r.returncode == 0 else "could not rebuild the menu bar app: ")
-            + ("" if r.returncode == 0 else (r.stdout + r.stderr)[-300:]))
+        rec["menu"] = r.returncode == 0 and "could not build" not in r.stdout
+        say("rebuilt the menu bar app" if rec["menu"] else
+            "the menu bar app could not be rebuilt, so the one you have stays (the helper is updated): "
+            + (r.stdout + r.stderr)[-300:])
     log_event("update", **{k: v for k, v in rec.items() if k != "tests"},
               tests_ok=(rec["tests"] or {}).get("ok"))
     if IS_MAC:

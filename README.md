@@ -130,6 +130,25 @@ list. Improvement to the program itself goes the normal way: a Claude Code or Co
 reads the diary through these tools, changes the code, runs the tests, and `update`
 installs it.
 
+## Without Terminal
+
+After the first install, nothing needs Terminal. The shield's menu has a "This Mac's
+Guardian" entry with: Check for updates (and "Update Guardian" appears at the top when there
+is one), Keep a status page in Dropbox, Connect Claude and ChatGPT to Guardian, and Run a
+check-up. If the shield is ever gone, open Guardian from the Applications folder (a pointer
+is put there; the app itself lives in your home folder's Applications). Opening it twice
+does not give two shields. If its helper is not running, the menu says so and has "Start it".
+
+Updating never takes the shield away: the new one is built first, and if that fails the one
+you have stays and the update says so.
+
+The first install is still one line in Terminal, because a Mac will not run a program it
+has never seen without either that or an app signed by a registered developer. A
+downloadable, double-click Guardian needs two things that are decisions, not code: GitHub's
+build machines switched on for this repository (they compile and test the app on real Macs;
+`.github/workflows/ci.yml` is ready), and an Apple Developer ID so macOS opens it without a
+warning. See PLAN.md.
+
 ## How is it doing? (the status page)
 
 ```bash

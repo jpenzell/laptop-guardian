@@ -88,6 +88,7 @@ struct GState {
     var updateBehind = 0            // how many published changes this Mac does not have yet
     var updateRemote = ""
     var version = ""
+    var extra: [Action] = []        // entries the helper lists for "This Mac's Guardian"; busy = ticked, warning = asked first
 
     var age: Double { Date().timeIntervalSince1970 - ts }
     var helperDown: Bool { age > 150 }
@@ -160,6 +161,11 @@ func loadState(_ url: URL) -> GState? {
     s.updateBehind = Int(num(d["update_behind"]) ?? 0)
     s.updateRemote = d["update_remote"] as? String ?? ""
     s.version = d["version"] as? String ?? ""
+    for a in d["menu_extra"] as? [[String: Any]] ?? [] {
+        guard let id = a["id"] as? String else { continue }
+        s.extra.append(Action(id: id, label: a["label"] as? String ?? id, args: a["args"] as? [String: Any] ?? [:],
+                              busy: (a["checked"] as? Bool) ?? false, warning: a["confirm"] as? String ?? ""))
+    }
     if let st = d["settings"] as? [String: Any] {
         s.notify = (st["notify"] as? Bool) ?? true
         s.notifyLevel = st["notify_level"] as? String ?? "important"
@@ -1118,6 +1124,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         })
         menu.addItem(ClosureItem("Open the log folder") { NSWorkspace.shared.open(logsURL) })
         }
+        if !s.extra.isEmpty {       // what used to need Terminal; the helper decides what is listed
+            let more = NSMenuItem(title: "This Mac's Guardian", action: nil, keyEquivalent: "")
+            let mm = NSMenu()
+            mm.autoenablesItems = false
+            for a in s.extra {
+                mm.addItem(ClosureItem(a.label, checked: a.busy) { [weak self] in
+                    guard let me = self else { return }
+                    if a.warning.isEmpty || me.confirm(a.label, a.warning, button: "OK") {
+                        me.send(a.id, a.args, note: "Working...")
+                    }
+                })
+            }
+            more.submenu = mm
+            menu.addItem(more)
+        }
         menu.addItem(.separator())
         let about = infoItem(s.version.isEmpty ? "Guardian" : "Guardian \(s.version)",
                              s.advanced ? "advanced" : "basic")
@@ -1191,6 +1212,16 @@ if argv.count >= 2, argv[1] == "--menu" {
     d.build(m, s)
     dump(m)
     exit(0)
+}
+
+// One shield only. Opened a second time (from the Applications folder while the login copy is
+// running), the new one leaves at once; launchd does not restart a clean exit.
+if let bundleID = Bundle.main.bundleIdentifier {
+    func others() -> Int { NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).count - 1 }
+    if others() > 0 {
+        Thread.sleep(forTimeInterval: 3)        // an update replaces the old one: give it time to leave
+        if others() > 0 { exit(0) }
+    }
 }
 
 let app = NSApplication.shared

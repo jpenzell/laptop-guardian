@@ -5,6 +5,21 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## 1.2.0 (2026-12-07)
+
+- Fixed: the first monthly rollover of a long-lived diary put the current month's lines
+  into last month's archive, and a day's report then missed them (the first real Mac's page:
+  6 samples of a day that had 1,300, "last start: none"). Lines are now split by their own
+  month, and archives are also chosen by file date, which repairs a Mac already rolled over.
+- Without Terminal: "This Mac's Guardian" in the menu (check for updates, status page on/off,
+  connect Claude and ChatGPT, check-up). The helper lists these entries and the app draws
+  them, so later additions need no new app build.
+- A pointer to Guardian in the Applications folder; opening it twice gives one shield.
+- An update builds the new shield before touching the running one; a failed build leaves it.
+- A second copy into a cloud folder is offered only when it leaves the Mac above its disk floor.
+- CI workflow for real Macs (tests, app build on macOS 13 and 14); runs once GitHub Actions
+  is enabled for the repository.
+
 ## 1.1.0 (2026-12-07)
 
 - A click under "Needs a look" does the thing. Folder access, agent threads, the archive
