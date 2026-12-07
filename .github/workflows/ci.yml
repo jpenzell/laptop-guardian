@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "ci-*", "app-*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    name: Tests and app build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-13]
+    steps:
+      - uses: actions/checkout@v4
+      - name: What is this machine
+        run: sw_vers; uname -m; /usr/bin/python3 --version; swiftc --version
+      - name: Python tests (Apple's python3)
+        run: |
+          /usr/bin/python3 test_guardian.py
+          /usr/bin/python3 test_scratch.py
+          /usr/bin/python3 test_archive.py
+          /usr/bin/python3 test_mcp.py
+      - name: Extension logic tests (jsc)
+        run: /System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc chrome-extension/test_logic_jsc.js
+      - name: Build the menu bar app
+        run: bash menubar/build.sh
+      - name: The app answers without a menu bar
+        run: |
+          APP=menubar/build/Guardian.app
+          codesign --verify --strict "$APP"
+          /usr/bin/python3 guardian.py watch --once --dry-run || true
+          "$APP/Contents/MacOS/Guardian" --menu /dev/null | head -20
+          lipo -archs "$APP/Contents/MacOS/Guardian"
+      - name: First run on a real Mac (read-only)
+        run: |
+          /usr/bin/python3 guardian.py doctor || true
+          /usr/bin/python3 guardian.py status -n 8
+          /usr/bin/python3 guardian.py scratch | head -30
