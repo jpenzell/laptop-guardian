@@ -130,6 +130,39 @@ list. Improvement to the program itself goes the normal way: a Claude Code or Co
 reads the diary through these tools, changes the code, runs the tests, and `update`
 installs it.
 
+## How is it doing? (the status page)
+
+```bash
+python3 guardian.py mirror on      # once per Mac
+```
+
+Each Mac then keeps one small page about itself in your Dropbox, `Guardian Status/<Mac>.md`,
+rewritten every hour: version, mode, what the helper last saw, a seven-day table (how often
+memory was tight, slow spells, refreshes, trims, disk freed, notifications, restarts,
+errors), the last day's report and, once a day, the full check-up. Open it from any device,
+or point an assistant at it: that is how a session that cannot reach your Macs can still say
+how every Guardian is running. It is written only, never read back, and holds app names, sizes
+and counts, not file names or conversation text. `mirror now` rewrites it at once; `mirror
+on --folder PATH` uses another synced folder; `mirror off` stops.
+
+## A click does the thing
+
+Everything under "Needs a look" either acts on the click or opens a window whose buttons act.
+None of them ends in a page of instructions:
+
+| it says | the click |
+|---|---|
+| an app has grown / the Mac is slow | refreshes or trims, after one confirmation |
+| only N GB of disk is free | "Free up disk space": pick an item, move it to the drive |
+| old work folders can move to a drive | the plan in a window with "Move them to <drive>" |
+| archived folders exist on one drive only | a picker of other drives and cloud folders, then copy and check |
+| Guardian is not allowed to read your folders | buttons that open the Full Disk Access row, show the program to drag in Finder, and check again (restarting the helper if macOS needs that) |
+| agent threads are heavy or many | the list with "Trim idle helpers" and "Start a fresh thread" |
+
+Two things stay reports because they are reports: "Today's report" and "Run a check-up".
+One thing no program may do for you on a Mac: grant Full Disk Access, or press Chrome's
+"Load unpacked". For those the click takes you to the exact spot.
+
 ## Keeping it up to date
 
 ```bash
@@ -681,6 +714,7 @@ guardian.py chrome --close-duplicates   close duplicate URLs (all stay in Histor
 guardian.py doctor                 check install, permissions, swap ceiling, login items, whether a newer version is published
 guardian.py update [--check] [--force] [--no-tests]   fetch the newest version, test it, rebuild the shield, restart the helper
 guardian.py mcp install|uninstall|status [--client all|claude-desktop|claude-code|codex]   Guardian as an MCP tool server
+guardian.py mirror on|off|now|status [--folder PATH]   a status page for this Mac in your Dropbox
 guardian.py --version              the release and the commit it came from
 guardian.py install | uninstall    launchd agent
 guardian.py trim [--yes]           close an AI app's idle helper programs (dry run without --yes)

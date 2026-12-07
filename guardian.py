@@ -44,7 +44,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -259,6 +259,10 @@ DEFAULT_CONFIG = {
     # the diary rolls over monthly (events-YYYY-MM.jsonl, samples-YYYY-MM.tsv) and keeps this
     # many months; a file that passes the size cap mid-month rolls over early
     "diary": {"keep_months": 6, "max_mb": 64},
+    # A plain-text status page per Mac, rewritten every `hours` in a cloud folder (Dropbox by
+    # default), so the owner, or an assistant that cannot reach this Mac, can see how Guardian is
+    # doing on every Mac from anywhere. Written only, never read back. Off until `mirror on`.
+    "mirror": {"enabled": False, "folder": "", "hours": 1},
     "ai": {
         "command": "auto",
         "auto_after_episodes": 3,
@@ -2427,18 +2431,16 @@ def free_space_move(cfg: dict, menu: dict, picked: str, everything: bool = False
     return {"text": text, "moved": moved, "ok": bool(moved)}
 
 
-def second_copy_dialog(homes: dict, vols: list) -> dict:
-    """Pick the drive for the second copy; one click copies and checks."""
-    others = [v for v in vols if v["name"] != homes.get("drive")]
+def second_copy_dialog(homes: dict, places: list) -> dict:
+    """Pick where the second copy goes; one click copies and checks."""
     n, gb = len(homes.get("single") or []), (homes.get("mb") or 0) / 1024
     return {"heading": "A second copy of your archives",
             "intro": (f"{n} archived folder{'s' if n != 1 else ''} ({gb:.1f} GB) exist only on {homes.get('drive')}. "
                       "One drive is not a backup. Pick where the second copy goes; Guardian copies each archive and "
                       "checks it against the checksum recorded when it was written."),
-            "choices": {"label": "Copy to", "items": [{"id": v["path"], "label": f"{v['name']} ({v['free_mb'] / 1024:.0f} GB free)"}
-                                                      for v in others]},
-            "footer": ("Both drives must stay connected until it finishes. A folder you keep backups in works too: "
-                       "guardian.py archive --second-copy --to /path/to/folder"),
+            "choices": {"label": "Copy to", "items": [{"id": p["id"], "label": p["label"]} for p in places]},
+            "footer": ("The first drive must stay connected until it finishes. Any other folder you keep backups in "
+                       "works too: guardian.py archive --second-copy --to /path/to/folder"),
             "buttons": [{"label": "Close", "do": "close"},
                         {"label": "Copy and check", "do": "send", "action": "second_copy", "primary": True,
                          "working": "Copying each archive and checking it..."}]}
@@ -2610,6 +2612,113 @@ def access_help(program: str) -> list:
             "To see it in Finder next to that page:  open -R '" + app + "'",
             "This lets any background job run by this Python read your files; switch it off there any time.",
             "Then run `guardian.py install` (restarts the helper as that exact program) and `guardian.py doctor`."]
+
+
+def access_program(access: dict) -> str:
+    """The .app (or program) macOS must be told about: the one the helper is running as."""
+    program = (access or {}).get("program") or ""
+    return program.split(".app/")[0] + ".app" if ".app/" in program else program
+
+
+def access_dialog(access: dict, checked: str = "") -> dict:
+    """The folder-permission fix as a dialog with buttons that do each step. macOS lets no
+    program grant this for you; what can be done for you is opening the right settings row and
+    putting the program to drag next to it."""
+    settings, privacy = settings_names()
+    blocked = ", ".join((access or {}).get("blocked") or []) or "some of your folders"
+    app = access_program(access)
+    return {
+        "heading": "Let Guardian's helper read your folders",
+        "intro": (checked + " " if checked else "") + (
+            f"macOS is not letting the background helper read {blocked}, so it measures them as unknown and "
+            "cannot offer to move old work folders. macOS decides this per program and only you can allow it."),
+        "steps": [f"Click \"Open the settings page\". {settings} opens at {privacy} > Full Disk Access.",
+                  "Click \"Show the program\". Finder opens with one program selected.",
+                  "Drag that program from Finder into the list in the settings window and switch it on.",
+                  "Click \"I did it: check again\"."],
+        "box_title": "The program", "box_text": app or "(unknown)", "box_height": 44,
+        "footer": ("This lets background jobs run by this Python read your files; you can switch it off in the "
+                   "same list at any time."),
+        "buttons": [{"label": "Close", "do": "close"},
+                    {"label": "Show the program", "do": "send", "action": "access_reveal"},
+                    {"label": "Open the settings page", "do": "send", "action": "access_settings", "primary": True},
+                    {"label": "I did it: check again", "do": "send", "action": "access_recheck",
+                     "working": "Checking (the helper may restart; give it half a minute)..."}],
+    }
+
+
+def _run_open(args: list, menu: dict) -> bool:
+    """`open ...` on the Mac; a stand-in in tests. True when it worked."""
+    hook = menu.get("opener")
+    if hook:
+        return bool(hook(args))
+    try:
+        return subprocess.run(["open"] + list(args), capture_output=True, timeout=20).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def threads_dialog(scan: dict, cfg: dict, trims: list) -> dict:
+    """The list of agent threads with the two things that can be done about them."""
+    buttons = [{"label": "Close", "do": "close"}]
+    for t in trims or []:
+        buttons.append({"label": f"Trim idle {t['app']} helpers ({t['mb'] / 1024:.1f} GB)", "do": "send",
+                        "action": "trim", "args": {"app": t["app"]}})
+    buttons.append({"label": "Start a fresh thread from a long one\u2026", "do": "send", "action": "handoff",
+                    "primary": True})
+    n = len(scan.get("threads") or [])
+    return {"heading": "Agent threads and their size",
+            "intro": (f"{n} thread{'s' if n != 1 else ''} written recently. Each keeps a window and helper programs "
+                      "in memory, and a long history makes its app heavy. Trimming closes helpers that have done "
+                      "nothing for half an hour and interrupts nothing; a fresh thread carries a hand-off note "
+                      "over from a long one."),
+            "box_title": "Threads", "box_text": render_threads(scan, cfg), "box_height": 220,
+            "buttons": buttons}
+
+
+def cloud_folders() -> list:
+    """Cloud-synced folders on this Mac that can hold a second copy: [{name, path}]."""
+    out = []
+    for name, cands in (("Dropbox", [HOME / "Library/CloudStorage/Dropbox", HOME / "Dropbox"]
+                         + sorted((HOME / "Library/CloudStorage").glob("Dropbox-*"))),
+                        ("iCloud Drive", [HOME / "Library/Mobile Documents/com~apple~CloudDocs"])):
+        for c in cands:
+            try:
+                if c.is_dir():
+                    out.append({"name": name, "path": str(c)})
+                    break
+            except OSError:
+                continue
+    return out
+
+
+def second_copy_places(homes: dict, vols: list, free_gb, clouds: list = None) -> list:
+    """Where a second copy could go right now: other drives, then cloud folders that leave this
+    Mac at least 10 GB free while the copy uploads. [{id (a path), label}]"""
+    need_mb = sum(r["mb"] for r in homes.get("reachable") or [])
+    out = [{"id": v["path"], "label": f"{v['name']} ({v['free_mb'] / 1024:.0f} GB free)", "name": v["name"]}
+           for v in vols if v["name"] != homes.get("drive") and v["free_mb"] >= need_mb]
+    for c in (cloud_folders() if clouds is None else clouds):
+        if free_gb is not None and free_gb * 1024 - need_mb >= 10 * 1024:
+            out.append({"id": c["path"], "name": c["name"],
+                        "label": f"{c['name']} (it uploads from this Mac; make it online-only afterwards)"})
+    return out
+
+
+def archive_dialog(plan: dict, free_gb) -> dict:
+    """What could move to the drive, with the button that moves it."""
+    vol = plan["volume"]
+    n = len(plan["move"])
+    return {"heading": f"Move {plan['mb'] / 1024:.1f} GB of old work folders to {vol['name']}?",
+            "intro": (f"{n} folder{'s' if n != 1 else ''} no file change and no agent thread has touched for "
+                      f"{plan['days']}+ days. Each is copied to the drive as one archive, the copy is read back and "
+                      "compared, and only then is the folder removed here."
+                      + (f" This Mac has {free_gb} GB free." if free_gb is not None else "")),
+            "box_title": "The plan", "box_text": "\n".join(archive_lines(plan)), "box_height": 200,
+            "footer": "Bring one back any time: guardian.py archive --restore NAME. A notification says when it is done.",
+            "buttons": [{"label": "Not now", "do": "close"},
+                        {"label": f"Move them to {vol['name']}", "do": "send", "action": "archive_go", "primary": True,
+                         "working": "Copying and checking. This can take a while; a notification says when it is done."}]}
 
 
 # --------------------------------------------------------------------------
@@ -2841,13 +2950,8 @@ class ArchiveOps:
         return ask_dialog(text, buttons, default, timeout=300)
 
     def show(self, plan: dict):
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        path = LOG_DIR / "archive-plan.txt"
-        path.write_text("\n".join(
-            [f"Guardian, {datetime.now():%Y-%m-%d %H:%M}: what could move to an external drive", ""]
-            + archive_lines(plan) + ["", "Nothing has been copied or removed. Guardian will ask again shortly.",
-                                     f"Or do it yourself: python3 {Path(__file__).resolve()} archive --yes"]) + "\n")
-        show_page(path, "Old work folders that could move to a drive")
+        show_dialog("archive.json", archive_dialog(plan, sample_system().get("disk_free_gb")),
+                    "Old work folders that could move to a drive")
 
     def start(self, cfg: dict):
         """The copy runs in its own low-priority process: it can take half an hour, and the
@@ -3941,7 +4045,7 @@ def build_issues(cfg: dict, snap: dict, menu: dict) -> list:
         out.append({"id": "access", "severity": "warn",
                     "title": "Guardian is not allowed to read " + ", ".join(access["blocked"]),
                     "detail": "It measures them as unknown and cannot offer to move old work folders.",
-                    "action": {"id": "doctor", "label": "Show me the steps", "args": {}}})
+                    "action": {"id": "access_help", "label": "Fix it: open the settings page", "args": {}}})
     scan = (menu.get("archive_state") or {}).get("scan")
     plan = scan["plan"] if scan else None
     if plan and plan.get("volume") and plan["move"] and os.path.ismount(plan["volume"]["path"]):
@@ -3961,7 +4065,7 @@ def build_issues(cfg: dict, snap: dict, menu: dict) -> list:
                     "detail": f"{homes['mb'] / 1024:.1f} GB of your work has a single copy. If that drive fails, "
                               "it is gone.",
                     "action": {"id": "second_copy",
-                               "label": f"Copy them to {other['name']} too" if ready else "How to make a second copy",
+                               "label": f"Copy them to {other['name']} too" if ready else "Make a second copy\u2026",
                                "args": {"to": other["path"]} if ready else {}}})
     order = {"crit": 0, "warn": 1, "info": 2}
     return sorted(out, key=lambda i: order[i["severity"]])
@@ -4229,21 +4333,20 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
         menu["homes"] = homes
         to = req.get("to") or req.get("thread")      # the dialog's picker hands the drive over as "thread"
         vols = archive.volumes()
-        others = [v for v in vols if v["name"] != homes.get("drive")]
+        places = second_copy_places(homes, vols, sample_system().get("disk_free_gb"), menu.get("clouds"))
         if not homes["single"]:
             say("Every archived folder already has a second copy.")
         elif not homes["reachable"]:
-            say(f"Connect {homes['drive']} as well: the archives have to be read from it.", ok=False)
-        elif not to and others:
-            show_dialog("second-copy.json", second_copy_dialog(homes, vols), "A second copy of your archives")
-            say("Pick the drive for the second copy.")
-        elif not to or to not in {v["path"] for v in others}:
-            _show_text("second-copy.txt", SECOND_COPY_HELP.format(script=Path(__file__).resolve()),
-                       "A second copy of your archives")
-            say("No second drive is connected; opened the other ways to make a copy.", ok=False)
+            say(f"Connect {homes['drive']} first: the archives have to be read from it. Then click this again.", ok=False)
+        elif not places:
+            say("Nowhere to put a second copy right now. Plug in a second drive (or sign in to Dropbox on this "
+                "Mac), then click this again.", ok=False)
+        elif not to or to not in {p["id"] for p in places}:
+            show_dialog("second-copy.json", second_copy_dialog(homes, places), "A second copy of your archives")
+            say("Pick where the second copy goes.")
         else:
-            picked = next(v for v in others if v["path"] == to)
-            homes = dict(homes, other=picked)
+            picked = next(p for p in places if p["id"] == to)
+            homes = dict(homes, other={"name": picked["name"], "path": to})
             def job(homes=homes, to=to):
                 res = second_copy_run(cfg, homes, to, out=lambda _t: None)
                 menu["homes"] = archive_homes(cfg)
@@ -4253,8 +4356,43 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
     elif action == "threads":
         scan = thread_scan(cfg)
         menu["threads"] = scan
-        _show_text("threads-now.txt", render_threads(scan, cfg), "Agent threads")
+        trims = [t for t in menu.get("trim") or [] if t["mb"] >= 100]
+        show_dialog("threads.json", threads_dialog(scan, cfg, trims), "Agent threads")
         say("Opened the list of threads.")
+    elif action == "access_help":
+        show_dialog("access.json", access_dialog(menu.get("access") or {}), "Folder access")
+        say("Opened the steps, with a button for each.")
+    elif action == "access_settings":
+        ok = _run_open([FULL_DISK_ACCESS_PAGE], menu)
+        say("The settings page is open at Full Disk Access." if ok else
+            f"Could not open it. Open {settings_names()[0]} > {settings_names()[1]} > Full Disk Access by hand.", ok=ok)
+    elif action == "access_reveal":
+        app = access_program(menu.get("access") or {})
+        ok = bool(app) and _run_open(["-R", app], menu)
+        say("Finder shows the program. Drag it into the Full Disk Access list." if ok else
+            "Could not show the program in Finder.", ok=ok)
+    elif action == "access_recheck":
+        again = access_check(cfg)
+        log_event("access", ok=again["ok"], blocked=again["blocked"], program=again["program"], notified=False,
+                  full_disk_access=again.get("full_disk_access"))
+        menu["access"] = again
+        if not again["blocked"]:
+            (menu.get("archive_state") or {}).update(scan=None, next_check=0.0)
+            show_dialog("access.json", {"heading": "Guardian can read your folders now",
+                                        "intro": "Nothing else to do. The dot on the shield clears at the next look.",
+                                        "buttons": [{"label": "Close", "do": "close", "primary": True}]}, "Folder access")
+            say("Guardian can read your folders now.")
+        else:
+            # macOS applies a new grant to a program when it next starts: restart and look again
+            show_dialog("access.json", access_dialog(again, "Still refused just now, so the helper is restarting "
+                                                            "to pick the change up. If the dot on the shield is still "
+                                                            "there in a minute, the program in the list is not this one:"),
+                        "Folder access")
+            say("Still refused; restarting the helper to pick the change up.", ok=False)
+            restart = menu.get("restart") or (lambda: sh(["launchctl", "kickstart", "-k", f"{launchctl_domain()}/{LABEL}"])
+                                              if IS_MAC else None)
+            write_state(build_state(cfg, menu["snap"], menu)) if menu.get("snap") else None
+            restart()
     elif action == "handoff":
         menu["threads"] = thread_scan(cfg)
         cands = handoff_candidates(cfg)
@@ -4339,11 +4477,22 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
             elif plan["volume"] is None:
                 say(plan["why"].capitalize() + ".", ok=False)
             else:
-                rec = archive_ask(cfg, st, plan, sample_system().get("disk_free_gb"), menu.get("archive_ops"))
-                say({"accepted": "Moving the folders now. A notification will say when it is done.",
-                     "shown": "The list is open. Choose this again when you have looked.",
-                     "declined": "Nothing moved."}.get(rec.get("phase"), "No answer, so nothing moved."))
+                log_event("archive", phase="asked", folders=len(plan["move"]), mb=plan["mb"],
+                          volume=plan["volume"]["name"], via="menu")
+                show_dialog("archive.json", archive_dialog(plan, sample_system().get("disk_free_gb")),
+                            "Old work folders that could move to a drive")
+                say("The list is open, with a button to move them.")
         later(job, "Measuring your work folders...")
+    elif action == "archive_go":
+        st = menu.setdefault("archive_state", {})
+        plan = (st.get("scan") or {}).get("plan")
+        if not plan or not plan.get("move") or not plan.get("volume") or not os.path.ismount(plan["volume"]["path"]):
+            say("The list is out of date or the drive is gone. Choose \"Move old work folders\" again.", ok=False)
+            return False
+        st["scan"] = None
+        st["proc"] = (menu.get("archive_ops") or ArchiveOps()).start(cfg)
+        log_event("archive", phase="accepted", folders=len(plan["move"]), mb=plan["mb"], via="menu")
+        say(f"Moving {len(plan['move'])} folders to {plan['volume']['name']}. A notification says when it is done.")
     elif action == "close_duplicate_tabs":
         def job():
             lines = [ln for ln in _captured(lambda: chrome_tabs(close_duplicates=True)).splitlines()
@@ -4745,6 +4894,14 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
             if datetime.now().date() != rotated_day:
                 rotated_day = datetime.now().date()
                 rotate_diary(cfg=cfg)
+            # ---- the status page in the cloud folder (hourly; the check-up section once a day)
+            mcfg = cfg.get("mirror") or {}
+            if mcfg.get("enabled") and not once and not dry_run and background is not None and not background.busy() \
+                    and time.time() - menu.get("mirrored", 0.0) > float(mcfg.get("hours", 1)) * 3600:
+                menu["mirrored"] = time.time()
+                with_doc = datetime.now().date() != menu.get("mirror_doctor_day")
+                menu["mirror_doctor_day"] = datetime.now().date()
+                background.submit("mirror", lambda cfg=cfg, with_doc=with_doc: mirror_write(cfg, with_doctor=with_doc))
             # ---- is a newer version published? (daily, in the background, never pulled by itself)
             ucfg = cfg.get("update") or DEFAULT_CONFIG["update"]
             if not once and ucfg.get("check", True) and background is not None and not background.busy() \
@@ -5498,6 +5655,174 @@ def update_apply(cfg: dict, script: Path, force: bool = False, tests: bool = Tru
 
 
 # --------------------------------------------------------------------------
+# Mirror: one status page per Mac in a cloud folder, written only, never read back
+# --------------------------------------------------------------------------
+# Asked three times in a month: "check both Guardians and tell me how they are doing". An
+# assistant in the cloud cannot reach either Mac; the diary is on the Mac. So each Mac writes a
+# small page about itself where both the owner and the assistant can read it.
+
+MIRROR_SUBFOLDER = "Guardian Status"
+
+
+def mirror_folder(cfg: dict):
+    """Where the status page goes: the configured folder, else the Dropbox folder on this Mac."""
+    raw = ((cfg.get("mirror") or {}).get("folder") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    for c in cloud_folders():
+        if c["name"] == "Dropbox":
+            return Path(c["path"]) / MIRROR_SUBFOLDER
+    return None
+
+
+def daily_table(days: int = 7, now: datetime = None) -> list:
+    """Per day, newest last: how the Mac was and what Guardian did. One dict per day."""
+    now = now or datetime.now()
+    hours = days * 24 + now.hour + 1
+    rows = {}
+    for i in range(days - 1, -1, -1):
+        d = (now - timedelta(days=i)).strftime("%Y-%m-%d")
+        rows[d] = {"day": d, "samples": 0, "tight": 0, "slow": 0, "refreshes": 0, "trims": 0, "freed_mb": 0,
+                   "notes": 0, "errors": 0, "starts": 0, "moved_mb": 0, "tabs_slept": 0}
+    for parts in read_samples(hours):
+        r = rows.get(parts[0][:10])
+        if r is not None:
+            r["samples"] += 1
+            r["tight"] += parts[1] not in ("1", "None")
+    for e in read_events(hours):
+        r = rows.get(str(e.get("ts"))[:10])
+        if r is None or e.get("simulated") or e.get("dry_run"):
+            continue
+        k = e.get("kind")
+        if k == "lag":
+            r["slow"] += 1
+        elif k == "refresh" and e.get("phase") == "done":
+            r["refreshes"] += 1
+            r["freed_mb"] += int(e.get("caches_freed_mb") or 0)
+        elif k == "trim" and e.get("closed"):
+            r["trims"] += 1
+        elif k in ("hygiene", "scratch"):
+            r["freed_mb"] += int(e.get("freed_mb") or 0)
+        elif k == "decision" and e.get("action") == "notify" and e.get("result") == "notified":
+            r["notes"] += 1
+        elif k == "error":
+            r["errors"] += 1
+        elif k == "start":
+            r["starts"] += 1
+        elif k == "archive" and e.get("phase") == "done":
+            r["moved_mb"] += int(e.get("mb") or 0)
+        elif k == "chrome":
+            r["tabs_slept"] += int(e.get("stepped_aside") or 0)
+    return list(rows.values())
+
+
+def mirror_text(cfg: dict, doctor_text: str = "") -> str:
+    """The status page. Process names, sizes and counts; no file names, no conversation text."""
+    now = datetime.now()
+    v = version_info()
+    lines = [f"# Guardian on {HOSTNAME}", "",
+             f"Written {now:%Y-%m-%d %H:%M} by the helper on this Mac. Rewritten every "
+             f"{(cfg.get('mirror') or {}).get('hours', 1)} h; if this time is old, the helper is not running "
+             "(or the Mac is asleep).", "",
+             f"- Version: {VERSION}" + (f" ({v['commit']}, {v['date']})" if v.get("commit") else ""),
+             f"- Mode: {cfg['mode']}{', autopilot' if cfg.get('autopilot') else ''}"
+             f"{', PAUSED' if PAUSE_PATH.exists() else ''}; refresh consent: "
+             + (", ".join(f"{a}={m}" for a, m in ((cfg.get('refresh') or {}).get('apps') or {}).items()) or "none")]
+    try:
+        st = json.loads(state_path().read_text())
+    except (OSError, ValueError):
+        st = None
+    if st:
+        age = int(time.time() - float(st.get("ts") or 0))
+        lines += [f"- Helper last looked {age}s before this was written: \"{st.get('headline')}\"",
+                  f"- Memory: {st.get('free_pct')}% free of {round((st.get('mem_total_mb') or 0) / 1024)} GB; swap "
+                  f"{round((st.get('swap_used_mb') or 0) / 1024, 1)} GB; lag {((st.get('lag') or {}).get('level'))}",
+                  f"- Disk: {st.get('disk_free_gb')} GB free (floor {st.get('disk_floor_gb')} GB)",
+                  "- Biggest: " + ", ".join(f"{t['key']} {t['gb']} GB" for t in (st.get("top") or [])[:5]),
+                  "- Needs a look: " + ("; ".join(i["title"] for i in st.get("issues") or []) or "nothing"),
+                  f"- Chrome extension: running {st.get('chrome_ext') or 'unknown'}, on disk {st.get('chrome_ext_here')}, "
+                  f"last asked {st.get('chrome_link_age')}s before",
+                  f"- Update: {st.get('update_behind') or 0} published change(s) not installed"]
+    else:
+        lines.append("- No state file: the helper has not written one.")
+    last_start = next((e for e in reversed(read_events(24 * 30)) if e.get("kind") == "start"), None)
+    if last_start:
+        lines.append(f"- Helper running since {last_start['ts']} (version {last_start.get('version')})")
+    lines += ["", "## Last 7 days", "",
+              "| day | looks | tight | slow spells | refreshes | trims | disk freed | moved to drive | tabs slept | notifications | restarts | errors |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in daily_table(7, now):
+        tight = f"{round(100 * r['tight'] / r['samples'])}%" if r["samples"] else "-"
+        lines.append(f"| {r['day']} | {r['samples']} | {tight} | {r['slow']} | {r['refreshes']} | {r['trims']} | "
+                     f"{r['freed_mb'] / 1024:.1f} GB | {r['moved_mb'] / 1024:.1f} GB | {r['tabs_slept']} | {r['notes']} | "
+                     f"{r['starts']} | {r['errors']} |")
+    lines += ["", "About 2,880 looks is a full day awake. \"Tight\" is the share of looks with macOS under memory "
+                  "pressure; \"slow spells\" are the times memory was being shuffled fast enough to feel.", "",
+              render_report(24).replace("# Guardian report", "## Report")]
+    errs = [e for e in read_events(72) if e.get("kind") == "error"][-8:]
+    if errs:
+        lines += ["## Errors, last 3 days", ""] + [f"- {e['ts']}: {e.get('job') or ''} {str(e.get('error'))[:200]}" for e in errs] + [""]
+    if doctor_text:
+        lines += ["## Check-up", "", "```", doctor_text.rstrip(), "```", ""]
+    return "\n".join(lines) + "\n"
+
+
+def mirror_write(cfg: dict, with_doctor: bool = False):
+    """Write the page (atomically). Returns its path, or None when there is nowhere to write."""
+    folder = mirror_folder(cfg)
+    if folder is None:
+        return None
+    doc = ""
+    if with_doctor:
+        try:
+            import contextlib
+            import io
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                doctor(cfg, Path(__file__))
+            doc = buf.getvalue()
+        except Exception as e:       # the page matters more than its last section
+            doc = f"(the check-up failed: {e!r})"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{HOSTNAME}.md"
+        tmp = folder / f".{HOSTNAME}.md.tmp"
+        tmp.write_text(mirror_text(cfg, doc))
+        os.replace(tmp, path)
+        return path
+    except OSError as e:
+        log_event("error", error=repr(e), job="mirror")
+        return None
+
+
+def mirror_cmd(cfg: dict, args):
+    mcfg = cfg.get("mirror") or {}
+    if args.state == "on":
+        changes = {"mirror": {"enabled": True}}
+        if args.folder:
+            changes["mirror"]["folder"] = str(Path(args.folder).expanduser())
+        cfg = deep_merge(cfg, changes)
+        if mirror_folder(cfg) is None:
+            print("No Dropbox folder was found on this Mac. Name a folder that syncs: guardian.py mirror on --folder PATH")
+            return
+        apply_config_change(changes, "mirror on")
+        path = mirror_write(cfg, with_doctor=True)
+        print(f"mirror on: {path}" if path else "mirror on, but the page could not be written (see guardian.py doctor)")
+        print("The helper rewrites it every hour. It holds app names, sizes and counts; no file names or conversation text.")
+    elif args.state == "off":
+        apply_config_change({"mirror": {"enabled": False}}, "mirror off")
+        print("mirror off (the last page stays where it is; delete it if you like)")
+    elif args.state == "now":
+        path = mirror_write(cfg, with_doctor=True)
+        print(f"written: {path}" if path else "nowhere to write: no Dropbox folder found and no mirror.folder set")
+    else:
+        folder = mirror_folder(cfg)
+        page = (folder / f"{HOSTNAME}.md") if folder else None
+        when = datetime.fromtimestamp(page.stat().st_mtime).strftime("%Y-%m-%d %H:%M") if page and page.exists() else "never"
+        print(f"mirror: {'on' if mcfg.get('enabled') else 'off'}; folder: {folder or 'none found'}; last written: {when}")
+
+
+# --------------------------------------------------------------------------
 # MCP: Guardian as a tool server for Claude Desktop, Claude Code and the Codex CLI
 # --------------------------------------------------------------------------
 
@@ -6068,6 +6393,9 @@ def main(argv=None):
     p.add_argument("state", nargs="?", choices=["install", "uninstall", "status"], default="status")
     p.add_argument("--client", choices=["all", "claude-desktop", "claude-code", "codex"], default="all")
     p.add_argument("--dry-run", action="store_true", help="show what would be written")
+    p = sub.add_parser("mirror", help="on | off | now | status: a status page for this Mac in your Dropbox, so every Mac's Guardian can be checked from anywhere")
+    p.add_argument("state", nargs="?", choices=["on", "off", "now", "status"], default="status")
+    p.add_argument("--folder", help="a synced folder to write into (default: Dropbox/Guardian Status)")
     p = sub.add_parser("update", help="fetch the newest version, test it, and restart the helper and the menu bar app")
     p.add_argument("--check", action="store_true", help="only say whether a newer version exists")
     p.add_argument("--force", action="store_true", help="set local edits aside (git stash) first")
@@ -6130,6 +6458,8 @@ def main(argv=None):
         update_cmd(cfg, args, script)
     elif args.cmd == "mcp":
         mcp_cmd(args, script)
+    elif args.cmd == "mirror":
+        mirror_cmd(cfg, args)
     elif args.cmd == "install":
         install(cfg, script)
     elif args.cmd == "uninstall":

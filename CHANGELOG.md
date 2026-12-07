@@ -5,6 +5,19 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## 1.1.0 (2026-12-07)
+
+- A click under "Needs a look" does the thing. Folder access, agent threads, the archive
+  offer and the second copy no longer open a page of text: each opens a window whose buttons
+  act (open the Full Disk Access row, show the program to drag, check again and restart the
+  helper if needed; trim or start a fresh thread; "Move them to <drive>"; pick a drive or a
+  cloud folder and copy). A second copy can go to Dropbox or iCloud Drive when the copy leaves
+  10 GB free. Tests prove no issue's click writes a text page.
+- `mirror on`: each Mac keeps a status page about itself in Dropbox (`Guardian Status/<Mac>.md`,
+  hourly; seven-day table, last report, daily check-up), so every Mac's Guardian can be
+  checked from anywhere, including by an assistant that cannot reach the Mac.
+- No change to the menu bar app's Swift code: the new windows use the dialog it already draws.
+
 ## 1.0.0 (2026-12-01)
 
 The close-out release. Everything below ran on two Macs for two weeks first.

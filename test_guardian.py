@@ -1653,10 +1653,21 @@ class ArchiveTests(unittest.TestCase):
         issue = [i for i in g.build_issues(self.cfg, snap, menu) if i["id"] == "one-copy"][0]
         self.assertEqual(issue["title"], f"2 archived folders exist only on {homes['drive']}")
         self.assertIn("If that drive fails, it is gone.", issue["detail"])
-        self.assertEqual(issue["action"], {"id": "second_copy", "label": "How to make a second copy", "args": {}},
-                         "no second drive connected: explain, do not guess a place")
+        self.assertEqual(issue["action"], {"id": "second_copy", "label": "Make a second copy\u2026", "args": {}},
+                         "no second drive connected: the click finds the places itself")
         g.handle_request({"action": "second_copy", "ts": g.time.time()}, self.cfg, menu)
-        self.assertIn("a single drive is not a backup", (g.LOG_DIR / "second-copy.txt").read_text())
+        self.assertFalse((g.LOG_DIR / "second-copy.txt").exists(), "never a page of instructions")
+        self.assertIn("Nowhere to put a second copy right now", menu["last_action"]["text"])
+        # a cloud folder on this Mac is a place too, when the copy leaves room on the disk
+        cloud = self.tmp / "Dropbox"
+        cloud.mkdir()
+        menu["clouds"] = [{"name": "Dropbox", "path": str(cloud)}]
+        g.handle_request({"action": "second_copy", "ts": g.time.time()}, self.cfg, menu)
+        spec = json.loads((g.LOG_DIR / "second-copy.json").read_text())
+        self.assertEqual([i["id"] for i in spec["choices"]["items"]], [str(cloud)])
+        self.assertEqual(spec["buttons"][-1]["action"], "second_copy")
+        self.assertIn("Pick where the second copy goes", menu["last_action"]["text"])
+        menu["clouds"] = []
         # a second drive is connected: the button names it, and the copy is checked
         second.mkdir()
         archive.volumes = lambda: [{"name": "Backup", "path": str(second), "fs": "apfs", "free_mb": 900_000}]
@@ -1827,7 +1838,7 @@ class MenuTests(unittest.TestCase):
         finally:
             g.os.path.ismount = saved
         self.assertEqual([(i["id"], i["severity"], i["action"]["id"]) for i in many["issues"]],
-                         [("disk-low", "warn", "free_space"), ("access", "warn", "doctor"),
+                         [("disk-low", "warn", "free_space"), ("access", "warn", "access_help"),
                           ("chrome", "info", "close_duplicate_tabs"), ("archive", "info", "archive")])
         self.assertIn("5.0 GB of old work folders can move to My Passport", many["issues"][3]["title"])
         self.assertEqual(many["top"][0], {"key": "ChatGPT", "gb": 1.0, "n": 118})
@@ -2285,11 +2296,18 @@ class AheadTests(unittest.TestCase):
         g.handle_request({"action": "trim", "app": "Claude", "ts": g.time.time()}, self.cfg, menu)
         self.assertEqual(self.killed, [])
         self.assertFalse(menu["last_action"]["ok"])
+        menu["trim"] = [{"app": "ChatGPT", "n": 12, "mb": 327}]
         g.handle_request({"action": "threads", "ts": g.time.time()}, self.cfg, menu)
-        self.assertIn("Agent threads written in the last 2 hours: 0", (g.LOG_DIR / "threads-now.txt").read_text())
+        spec = json.loads((g.LOG_DIR / "threads.json").read_text())
+        self.assertIn("Agent threads written in the last 2 hours: 0", spec["box_text"])
+        self.assertEqual([(b["label"], b.get("action")) for b in spec["buttons"]],
+                         [("Close", None), ("Trim idle ChatGPT helpers (0.3 GB)", "trim"),
+                          ("Start a fresh thread from a long one\u2026", "handoff")],
+                         "the list comes with the buttons that act on it")
+        self.assertFalse((g.LOG_DIR / "threads-now.txt").exists())
         # 2026-11-11: the page opened behind the app in front and nothing was seen. The helper
         # no longer opens it; it names it, and the menu bar app shows it in front.
-        self.assertEqual((g.PAGE["path"], g.PAGE["title"]), (str(g.LOG_DIR / "threads-now.txt"), "Agent threads"))
+        self.assertEqual((g.PAGE["path"], g.PAGE["title"]), (str(g.LOG_DIR / "threads.json"), "Agent threads"))
         self.assertAlmostEqual(g.PAGE["ts"], g.time.time(), delta=5)
         snap = {"sample": dict(sample(level=1, free=60), mem_total_mb=8192), "groups": [], "quiet": ""}
         self.assertEqual(g.build_state(self.cfg, snap, menu)["page"]["title"], "Agent threads")
@@ -3468,8 +3486,15 @@ class FreeSpaceTests(unittest.TestCase):
         homes = {"drive": "My Passport", "single": [1, 2, 3], "mb": 5000}
         vols = [{"name": "My Passport", "path": "/Volumes/My Passport", "free_mb": 100000},
                 {"name": "Backup2", "path": "/Volumes/Backup2", "free_mb": 400000}]
-        spec = g.second_copy_dialog(homes, vols)
-        self.assertEqual([i["id"] for i in spec["choices"]["items"]], ["/Volumes/Backup2"])
+        homes["reachable"] = [{"mb": 2500}, {"mb": 2500}]
+        places = g.second_copy_places(homes, vols, 40.0, clouds=[{"name": "Dropbox", "path": "/Users/x/Dropbox"}])
+        self.assertEqual([p["id"] for p in places], ["/Volumes/Backup2", "/Users/x/Dropbox"])
+        self.assertEqual([p["id"] for p in g.second_copy_places(homes, vols, 12.0, clouds=[{"name": "Dropbox", "path": "/d"}])],
+                         ["/Volumes/Backup2"], "a cloud folder is not offered when the copy would leave under 10 GB free")
+        small = [dict(vols[1], free_mb=1000)]
+        self.assertEqual(g.second_copy_places(homes, small, 12.0, clouds=[]), [], "a drive without room is not offered")
+        spec = g.second_copy_dialog(homes, places)
+        self.assertEqual([i["id"] for i in spec["choices"]["items"]], ["/Volumes/Backup2", "/Users/x/Dropbox"])
         self.assertIn("3 archived folders (4.9 GB) exist only on My Passport", spec["intro"])
         self.assertEqual(spec["buttons"][-1]["action"], "second_copy")
 
@@ -3502,6 +3527,193 @@ class McpConfigTests(unittest.TestCase):
         self.assertIn('command = "/other/python3"', twice)
         self.assertIn("[mcp_servers.other]", twice)
         self.assertEqual(g.mcp_merge_toml("", entry).splitlines()[0], "[mcp_servers.guardian]")
+
+
+class ClicksActTests(unittest.TestCase):
+    """A click on something under "Needs a look" does the thing, or opens a dialog whose buttons
+    do it. It never ends in a page of text to read."""
+
+    def setUp(self):
+        self.cfg = g.load_config(g.Path("/nonexistent"))
+        self.tmp = g.Path(tempfile.mkdtemp(dir=SANDBOX))
+        self.saved = (g.LOG_DIR, g.EVENTS_PATH)
+        g.LOG_DIR, g.EVENTS_PATH = self.tmp, self.tmp / "events.jsonl"
+        g.PAGE.update(ts=0.0, path="", title="")
+        self.opened = []
+        self.restarts = []
+        self.menu = {"background": g.Background(), "dirty": False, "last_action": None, "archive_state": {},
+                     "access": {"blocked": ["~/Documents"], "ok": [], "program":
+                                "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/"
+                                "Resources/Python.app/Contents/MacOS/Python"},
+                     "opener": lambda args: self.opened.append(args) or True,
+                     "restart": lambda: self.restarts.append(1), "clouds": []}
+
+    def tearDown(self):
+        g.LOG_DIR, g.EVENTS_PATH = self.saved
+
+    def click(self, action, **args):
+        g.handle_request(dict(args, action=action, ts=g.time.time()), self.cfg, self.menu)
+        if self.menu["background"].thread:
+            self.menu["background"].thread.join(10)
+
+    def test_folder_access_is_three_buttons(self):
+        self.click("access_help")
+        spec = json.loads((self.tmp / "access.json").read_text())
+        self.assertEqual([b.get("action") for b in spec["buttons"]],
+                         [None, "access_reveal", "access_settings", "access_recheck"])
+        self.assertTrue(spec["box_text"].endswith("Resources/Python.app"), "the program to drag, not the binary inside it")
+        self.click("access_settings")
+        self.assertEqual(self.opened[-1], [g.FULL_DISK_ACCESS_PAGE])
+        self.click("access_reveal")
+        self.assertEqual(self.opened[-1][0], "-R")
+        self.assertTrue(self.opened[-1][1].endswith("Python.app"))
+        saved = g.access_check
+        try:
+            g.access_check = lambda cfg: {"ts": 1.0, "ok": [], "blocked": ["~/Documents"], "program": "/x/Python.app/Contents/MacOS/Python",
+                                          "errors": {}, "full_disk_access": False}
+            self.click("access_recheck")
+            self.assertEqual(self.restarts, [1], "a grant applies when the program next starts: the helper restarts itself")
+            self.assertIn("Still refused", json.loads((self.tmp / "access.json").read_text())["intro"])
+            g.access_check = lambda cfg: {"ts": 2.0, "ok": ["~/Documents"], "blocked": [], "program": "/x/Python.app/Contents/MacOS/Python",
+                                          "errors": {}, "full_disk_access": True}
+            self.click("access_recheck")
+            self.assertEqual(self.restarts, [1], "no restart once it reads")
+            self.assertEqual(self.menu["access"]["blocked"], [])
+            self.assertIn("can read your folders now", json.loads((self.tmp / "access.json").read_text())["heading"])
+        finally:
+            g.access_check = saved
+
+    def test_archive_click_shows_the_plan_with_a_move_button_and_the_button_moves(self):
+        import archive
+        vol = {"name": "My Passport", "path": str(self.tmp), "base": str(self.tmp), "fs": "apfs", "free_mb": 900_000}
+        plan = {"days": 30, "mb": 5100, "volume": vol, "why": "", "problems": [], "keep": [],
+                "move": [{"root": "/r", "name": "old", "path": "/r/old", "mb": 5100, "age_days": 41, "logical_mb": 5100}]}
+        started = []
+
+        class Ops:
+            def start(self, cfg):
+                started.append(1)
+                return "proc"
+        saved = (archive.volumes, g.archive_plan, g.os.path.ismount, g.sample_system)
+        archive.volumes = lambda: [vol]
+        g.archive_plan = lambda cfg, **kw: plan
+        g.os.path.ismount = lambda p: True
+        g.sample_system = lambda: {"disk_free_gb": 18.2}
+        self.menu["archive_ops"] = Ops()
+        try:
+            self.click("archive")
+            spec = json.loads((self.tmp / "archive.json").read_text())
+            self.assertEqual(spec["buttons"][-1]["label"], "Move them to My Passport")
+            self.assertEqual(spec["buttons"][-1]["action"], "archive_go")
+            self.assertIn("unused   41 days", spec["box_text"])
+            self.assertEqual(started, [], "showing the plan moves nothing")
+            self.click("archive_go")
+            self.assertEqual(started, [1])
+            self.assertIn("Moving 1 folders to My Passport", self.menu["last_action"]["text"])
+            self.click("archive_go")
+            self.assertEqual(started, [1], "a second click without a fresh list does nothing")
+            self.assertFalse(self.menu["last_action"]["ok"])
+        finally:
+            archive.volumes, g.archive_plan, g.os.path.ismount, g.sample_system = saved
+
+    def test_no_issue_action_ends_in_a_text_page(self):
+        import archive
+        saved = (archive.volumes, g.chrome_tabs, g.free_space_build, g.sample_system)
+        archive.volumes = lambda: []
+        g.chrome_tabs = lambda close_duplicates=False, json_out=False: print("Chrome: 3 tabs in 1 windows; 0 duplicate tabs")
+        g.free_space_build = lambda cfg, menu, show=True: g.show_dialog("free-space.json", {"heading": "x"}, "Free up disk space")
+        g.sample_system = lambda: {"disk_free_gb": 18.0}
+        self.menu.update(osascript=lambda script: True, procs=lambda: [], helpers={},
+                         homes={"single": [], "reachable": [], "drive": "", "mb": 0, "other": None})
+        try:
+            for action, args in [("trim", {"app": "ChatGPT"}), ("refresh_cancel", {"app": "ChatGPT"}), ("handoff", {}),
+                                 ("threads", {}), ("close_duplicate_tabs", {}), ("open_extensions", {}),
+                                 ("free_space", {}), ("access_help", {}), ("archive", {}), ("second_copy", {})]:
+                g.PAGE.update(ts=0.0, path="", title="")
+                self.click(action, **args)
+                self.assertFalse(g.PAGE["path"].endswith((".txt", ".md")), f"{action} opened a page of text: {g.PAGE['path']}")
+            self.assertEqual(sorted(p.name for p in self.tmp.glob("*.txt")), [], "no text page was written at all")
+        finally:
+            archive.volumes, g.chrome_tabs, g.free_space_build, g.sample_system = saved
+
+    def test_every_issue_action_is_one_the_helper_handles(self):
+        import inspect
+        src = inspect.getsource(g.build_issues)
+        ids = set(g.re.findall(r'"id": "([a-z_]+)", "label"', src))
+        handled = set(g.re.findall(r'action == "([a-z_]+)"', inspect.getsource(g.handle_request)))
+        self.assertTrue(ids, "the issue actions were found")
+        self.assertEqual(ids - handled, set(), "an issue offers a click the helper does not know")
+        self.assertNotIn("doctor", ids, "the check-up is a report, not a fix; no issue may lead to it")
+
+
+class MirrorTests(unittest.TestCase):
+    """The status page each Mac writes about itself into a cloud folder."""
+
+    def setUp(self):
+        self.cfg = g.load_config(g.Path("/nonexistent"))
+        self.tmp = g.Path(tempfile.mkdtemp(dir=SANDBOX))
+        self.saved = (g.LOG_DIR, g.EVENTS_PATH, g.SAMPLES_PATH, g.HOME)
+        g.LOG_DIR, g.EVENTS_PATH, g.SAMPLES_PATH = self.tmp, self.tmp / "events.jsonl", self.tmp / "samples.tsv"
+        g.HOME = self.tmp / "home"
+        g.HOME.mkdir()
+        g._header_checked.discard(str(g.SAMPLES_PATH))
+
+    def tearDown(self):
+        g.LOG_DIR, g.EVENTS_PATH, g.SAMPLES_PATH, g.HOME = self.saved
+
+    def event(self, when, kind, **fields):
+        with g.EVENTS_PATH.open("a") as f:
+            f.write(json.dumps(dict(fields, ts=when.isoformat(timespec="seconds"), kind=kind)) + "\n")
+
+    def test_daily_table_counts_what_happened_each_day(self):
+        now = g.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)
+        yesterday = now - g.timedelta(days=1)
+        with g.SAMPLES_PATH.open("w") as f:
+            f.write(g.SAMPLES_HEADER + "\n")
+            for i in range(4):
+                f.write("\t".join([(yesterday + g.timedelta(minutes=i)).isoformat(timespec="seconds"),
+                                    "2" if i < 3 else "1", "20", "0", "0", "1", "50", "", "", "", ""]) + "\n")
+        self.event(yesterday, "lag", level="slow")
+        self.event(yesterday, "refresh", app="ChatGPT", phase="done", caches_freed_mb=2048)
+        self.event(yesterday, "refresh", app="ChatGPT", phase="done", dry_run=True)
+        self.event(yesterday, "trim", app="ChatGPT", closed=12)
+        self.event(yesterday, "hygiene", freed_mb=1024)
+        self.event(yesterday, "decision", action="notify", result="notified", **{"class": "pressure"})
+        self.event(yesterday, "decision", action="notify", result="suppressed (quiet: Keynote)", **{"class": "pressure"})
+        self.event(yesterday, "chrome", stepped_aside=7)
+        self.event(now, "error", error="boom")
+        self.event(now, "start", version="1.1.0")
+        rows = g.daily_table(7, now)
+        self.assertEqual(len(rows), 7)
+        y, today = rows[-2], rows[-1]
+        self.assertEqual((y["samples"], y["tight"], y["slow"], y["refreshes"], y["trims"], y["freed_mb"], y["notes"],
+                          y["tabs_slept"]), (4, 3, 1, 1, 1, 3072, 1, 7))
+        self.assertEqual((today["errors"], today["starts"], today["samples"]), (1, 1, 0))
+        self.assertEqual(rows[0]["samples"], 0)
+
+    def test_page_goes_to_dropbox_and_says_what_matters(self):
+        self.assertIsNone(g.mirror_folder(self.cfg), "no cloud folder: nowhere to write")
+        self.assertIsNone(g.mirror_write(self.cfg))
+        (g.HOME / "Library/CloudStorage/Dropbox").mkdir(parents=True)
+        folder = g.mirror_folder(self.cfg)
+        self.assertEqual(folder, g.HOME / "Library/CloudStorage/Dropbox" / "Guardian Status")
+        g.write_state({"ts": g.time.time(), "headline": "Memory is tight", "free_pct": 18, "mem_total_mb": 8192,
+                       "swap_used_mb": 5120, "lag": {"level": "none"}, "disk_free_gb": 19.4, "disk_floor_gb": 20,
+                       "top": [{"key": "Claude", "gb": 5.5}, {"key": "Google Chrome", "gb": 2.1}],
+                       "issues": [{"title": "Only 19 GB of disk is free"}], "chrome_ext": "0.4.0",
+                       "chrome_ext_here": "0.4.0", "chrome_link_age": 30, "update_behind": 0})
+        self.event(g.datetime.now(), "error", error="OSError(1)", job="mirror")
+        path = g.mirror_write(self.cfg)
+        self.assertEqual(path, folder / f"{g.HOSTNAME}.md")
+        text = path.read_text()
+        for needle in (f"# Guardian on {g.HOSTNAME}", f"Version: {g.VERSION}", "\"Memory is tight\"", "Claude 5.5 GB",
+                       "Disk: 19.4 GB free (floor 20 GB)", "Needs a look: Only 19 GB of disk is free",
+                       "## Last 7 days", "## Report", "## Errors, last 3 days", "OSError(1)"):
+            self.assertIn(needle, text)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), [f"{g.HOSTNAME}.md"], "no temp file left behind")
+        named = dict(self.cfg, mirror={"enabled": True, "folder": str(self.tmp / "elsewhere"), "hours": 1})
+        self.assertEqual(g.mirror_write(named), self.tmp / "elsewhere" / f"{g.HOSTNAME}.md")
+        self.assertFalse(self.cfg["mirror"]["enabled"], "off until the owner turns it on")
 
 
 if __name__ == "__main__":
