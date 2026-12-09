@@ -16,14 +16,13 @@
 ## Deploying the server (once)
 
 The database already exists. The Worker is deployed by the **Beta server** workflow whenever
-`server/` changes on `main`, once these two repository secrets exist (GitHub > the repository >
+`server/` changes on `main`, once one repository secret exists (GitHub > the repository >
 Settings > Secrets and variables > Actions > New repository secret):
 
-1. `CLOUDFLARE_ACCOUNT_ID`: Cloudflare dashboard > Workers & Pages; the Account ID is in the
-   right-hand column.
-2. `CLOUDFLARE_API_TOKEN`: Cloudflare dashboard > My Profile > API Tokens > Create Token > use
-   the **Edit Cloudflare Workers** template, then *Add more* > Account > **D1** > Edit. Create it
-   and copy the token once.
+- `CLOUDFLARE_API_TOKEN`: Cloudflare dashboard > My Profile > API Tokens > Create Token > use
+  the **Edit Cloudflare Workers** template, then *Add more* > Account > **D1** > Edit. Create it
+  and copy the token once. (Only if that token can reach more than one Cloudflare account, also
+  add `CLOUDFLARE_ACCOUNT_ID`, from Workers & Pages, right-hand column.)
 
 Then run Actions > **Beta server** > Run workflow (or push a change to `server/`). The log ends
 with the Worker's address, `https://guardian-beta.<your-subdomain>.workers.dev`. That address

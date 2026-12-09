@@ -1,8 +1,9 @@
 name: Beta server
 
 # Tests the beta server (server/) and deploys it to Cloudflare. Needs two repository secrets:
-# CLOUDFLARE_API_TOKEN (a token allowed to edit Workers and D1) and CLOUDFLARE_ACCOUNT_ID.
-# Without them it only runs the tests. docs/BETA.md has the steps.
+# CLOUDFLARE_API_TOKEN (a token allowed to edit Workers and D1); CLOUDFLARE_ACCOUNT_ID only if
+# the token can reach more than one Cloudflare account. Without the token it only runs the tests.
+# docs/BETA.md has the steps.
 
 on:
   push:
@@ -32,11 +33,15 @@ jobs:
         run: node test.mjs
       - name: Database tables
         if: env.CLOUDFLARE_API_TOKEN != ''
-        run: npx --yes wrangler@3.99.0 d1 execute guardian-beta --remote --file schema.sql
+        run: |
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || unset CLOUDFLARE_ACCOUNT_ID
+          npx --yes wrangler@3.99.0 d1 execute guardian-beta --remote --file schema.sql
       - name: Deploy
         if: env.CLOUDFLARE_API_TOKEN != ''
-        run: npx --yes wrangler@3.99.0 deploy
+        run: |
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || unset CLOUDFLARE_ACCOUNT_ID
+          npx --yes wrangler@3.99.0 deploy
       - name: No Cloudflare token yet
         if: env.CLOUDFLARE_API_TOKEN == ''
         run: |
-          echo "::notice::Tests passed. Not deployed yet; the CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets are not set (docs/BETA.md)."
+          echo "::notice::Tests passed. Not deployed yet; the CLOUDFLARE_API_TOKEN secret is not set (docs/BETA.md)."
