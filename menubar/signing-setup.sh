@@ -34,14 +34,17 @@ say "This takes about ten minutes. When it waits for you it says so; it is not s
 line "Press Control-C to stop at any time. Running it again picks up where it left off;"
 line "  bash ~/laptop-guardian/menubar/signing-setup.sh --start-over   begins from scratch."
 
+DESK="${GUARDIAN_DESKTOP:-$HOME/Desktop}"
 apple_steps() {
-  say "Finder is showing the request (Guardian.certSigningRequest) and Apple's certificate page is"
+  # a copy on the Desktop: the working folder is inside Library, which a browser's file window
+  # hides (the first real run got stuck at "Choose File"). The request holds nothing secret.
+  cp "$CSR" "$DESK/Guardian.certSigningRequest" 2>/dev/null || true
+  say "The request (Guardian.certSigningRequest) is on your Desktop, and Apple's certificate page is"
   line "opening in your browser (sign in there if it asks). On that page:"
   line "  1. choose  Developer ID Application  and click Continue"
   line "  2. if it asks which kind, choose the  G2 Sub-CA  one"
-  line "  3. Choose File: pick Guardian.certSigningRequest (the file Finder is showing), Continue"
+  line "  3. Choose File > Desktop > Guardian.certSigningRequest, then Continue"
   line "  4. click Download (it lands in Downloads; leave it there)"
-  open -R "$CSR" </dev/null >/dev/null 2>&1 || true
   open "https://developer.apple.com/account/resources/certificates/add" </dev/null >/dev/null 2>&1 || true
 }
 
@@ -162,6 +165,7 @@ for NAME in DEVELOPER_ID_P12 DEVELOPER_ID_P12_PASSWORD NOTARY_APPLE_ID NOTARY_TE
 done
 printf '' | pbcopy
 rm -rf "$DIR"
+rm -f "$DESK/Guardian.certSigningRequest"
 say "Done. The signing key now exists only as a GitHub secret; this Mac's copy is deleted."
 say "Tell Claude \"the signing secrets are in\": it will make a signed test build, check that Apple"
 line "accepts it, and then publish Guardian for download."

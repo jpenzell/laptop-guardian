@@ -99,7 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           T="$RUNNER_TEMP/signing-test"; rm -rf "$T"; mkdir -p "$T/bin"
-          export GUARDIAN_SIGNING_DIR="$T/work" GUARDIAN_DOWNLOADS="$T/dl" CLIP="$T/clipboard.txt"
+          export GUARDIAN_SIGNING_DIR="$T/work" GUARDIAN_DOWNLOADS="$T/dl" GUARDIAN_DESKTOP="$T/desk" CLIP="$T/clipboard.txt"
           # stand-ins: the clipboard writes to a file; "opening Apple's page" makes the certificate
           # Apple would give back, from this run's key, a second later
           printf '#!/bin/bash\ncat >> "$CLIP"; echo >> "$CLIP"\n' > "$T/bin/pbcopy"
@@ -117,7 +117,7 @@ jobs:
           after() { awk -v n="$1" 'f { print; exit } $0 == n { f = 1 }' "$CLIP"; }
           for case in start-over stopped-halfway; do
             echo "::group::$case"
-            rm -rf "$GUARDIAN_SIGNING_DIR" "$GUARDIAN_DOWNLOADS" "$CLIP"; mkdir -p "$GUARDIAN_SIGNING_DIR" "$GUARDIAN_DOWNLOADS"
+            rm -rf "$GUARDIAN_SIGNING_DIR" "$GUARDIAN_DOWNLOADS" "$GUARDIAN_DESKTOP" "$CLIP"; mkdir -p "$GUARDIAN_SIGNING_DIR" "$GUARDIAN_DOWNLOADS" "$GUARDIAN_DESKTOP"
             ARG=""
             if [ "$case" = start-over ]; then echo junk > "$GUARDIAN_SIGNING_DIR/key.pem"; ARG=--start-over; fi
             # stopped halfway: the key was made, the request never was (the first real run)
@@ -126,7 +126,7 @@ jobs:
             # password, then Return for each of the ten clipboard steps
             { echo "test@example.com"; echo "Test Person"; echo; echo "abcd-efgh-ijkl-mnop"; for i in $(seq 10); do echo; done; } \
               | PATH="$T/bin:$PATH" bash menubar/signing-setup.sh $ARG
-            test ! -e "$GUARDIAN_SIGNING_DIR"
+            test ! -e "$GUARDIAN_SIGNING_DIR" && test ! -e "$GUARDIAN_DESKTOP/Guardian.certSigningRequest"
             test "$(after NOTARY_TEAM_ID)" = "TEAM123456"
             test "$(after NOTARY_APPLE_ID)" = "test@example.com"
             test "$(after NOTARY_PASSWORD)" = "abcd-efgh-ijkl-mnop"

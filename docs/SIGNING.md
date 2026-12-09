@@ -28,7 +28,7 @@ cd ~/laptop-guardian && python3 guardian.py update; bash menubar/signing-setup.s
 ```
 
 It asks for your Apple ID email and your name, makes the certificate request and opens Apple's
-certificate page (choose **Developer ID Application**, upload the file Finder is showing, click
+certificate page (choose **Developer ID Application**, upload Guardian.certSigningRequest from your Desktop, click
 Download). It checks that what you downloaded is the right kind of certificate and was made from
 this Mac's request, opens Apple's account page for the app-specific password (Part 1, step 3; you
 paste it into Terminal, where it does not show), then opens GitHub's New secret page and puts each
