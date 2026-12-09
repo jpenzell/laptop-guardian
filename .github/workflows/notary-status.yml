@@ -1,0 +1,36 @@
+name: Apple check status
+
+# Asks Apple's notary service how Guardian's submissions are going, without building anything.
+# Use it when a Release run is waiting on Apple: Actions > Apple check status > Run workflow.
+# With a submission ID it also prints Apple's report for that one submission.
+
+on:
+  workflow_dispatch:
+    inputs:
+      id:
+        description: "Submission ID (optional): print Apple's report for it"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  status:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    env:
+      APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+      TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+      APP_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+      SUBMISSION: ${{ inputs.id }}
+    steps:
+      - name: Submissions
+        run: |
+          set -u
+          A=(--apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_PASSWORD")
+          xcrun notarytool history "${A[@]}"
+          if [ -n "$SUBMISSION" ]; then
+            xcrun notarytool info "$SUBMISSION" "${A[@]}"
+            xcrun notarytool log "$SUBMISSION" "${A[@]}" || echo "(Apple has no report yet: it is still checking)"
+          fi

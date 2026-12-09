@@ -68,6 +68,7 @@ jobs:
           GUARDIAN_NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
           GUARDIAN_NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
           GUARDIAN_NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+          GUARDIAN_NOTARY_WAIT: 60m
         run: |
           bash menubar/build.sh
           bash menubar/package.sh
