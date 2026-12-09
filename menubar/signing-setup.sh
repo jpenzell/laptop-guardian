@@ -21,6 +21,83 @@ step() { printf '\n== %s\n' "$*"; }
 go_on() { printf '\n%s ' "${1:-Press Return when that is done.}"; read -r _; }
 fail() { printf '\n%s\n' "$*" >&2; exit 1; }
 
+# Ask Apple whether an Apple ID + app-specific password + team can send builds to be checked
+# ("notarized"). The first real setup saved a pair Apple refused, found only by the first build.
+notary_check() {
+  local out
+  out="$(xcrun notarytool history --apple-id "$1" --team-id "$2" --password "$3" </dev/null 2>&1)" && { echo ok; return; }
+  case "$out" in
+    *greement*) echo agreement ;;
+    *401*|*"Invalid credentials"*|*nauthenticated*|*"password is incorrect"*) echo bad ;;
+    *) echo unknown ;;
+  esac
+}
+
+ask_app_password() {
+  APPPW=""
+  while [ "${#APPPW}" -lt 16 ]; do
+    printf 'Waiting for you: paste the app-specific password and press Return (nothing appears as you paste; that is normal): '
+    read -r -s APPPW
+    printf '\n'
+    APPPW="$(printf '%s' "$APPPW" | tr -d ' ')"
+    [ "${#APPPW}" -ge 16 ] || say "That looks too short; it has four groups of four letters (xxxx-xxxx-xxxx-xxxx)."
+  done
+}
+
+# Sets EMAIL and APPPW to a pair Apple accepts for team TEAM (asks again until it does).
+get_notary_login() {
+  ask_app_password
+  while :; do
+    case "$(notary_check "$EMAIL" "$TEAM" "$APPPW")" in
+      ok) say "Apple accepted that Apple ID and app-specific password."; return ;;
+      agreement) say "Apple wants a new agreement accepted first: developer.apple.com > Account (sign in) shows it."
+                 open "https://developer.apple.com/account" </dev/null >/dev/null 2>&1 || true
+                 go_on "Waiting for you: accept it there, then press Return to ask Apple again."
+                 continue ;;
+      unknown) say "Could not ask Apple to check them right now (no network, or Apple's notary tool is missing);"
+               line "going on without the check."; return ;;
+    esac
+    say "Apple refused that pair: $EMAIL with that app-specific password."
+    line "The email must be the Apple ID you sign in to developer.apple.com with, and the password must be"
+    line "one made under that same Apple ID (account.apple.com > Sign-In and Security > App-Specific Passwords)."
+    printf 'Type the Apple ID email again (or just press Return to keep %s): ' "$EMAIL"
+    read -r again
+    [ -n "$again" ] && EMAIL="$again"
+    ask_app_password
+  done
+}
+
+if [ "${1:-}" = "--notary" ]; then
+  # Fix only the notarization login (NOTARY_APPLE_ID, NOTARY_TEAM_ID, NOTARY_PASSWORD).
+  say "Fixing the Apple ID and app-specific password the build machine uses to have Apple check builds."
+  printf 'Type the Apple ID email you sign in to developer.apple.com with, then press Return: '
+  read -r EMAIL
+  say "Your Team ID is ten letters and digits, shown at developer.apple.com > Account > Membership details"
+  line "(it is also the code in brackets in your certificate's name). That page is opening."
+  open "https://developer.apple.com/account#MembershipDetailsCard" </dev/null >/dev/null 2>&1 || true
+  printf 'Type the Team ID, then press Return: '
+  read -r TEAM
+  TEAM="$(printf '%s' "$TEAM" | tr -d ' ' | tr '[:lower:]' '[:upper:]')"
+  say "If you need a new app-specific password: account.apple.com > Sign-In and Security >"
+  line "App-Specific Passwords > the + button. That page is opening."
+  open "https://account.apple.com/account/manage" </dev/null >/dev/null 2>&1 || true
+  get_notary_login
+  say "GitHub's secrets page is opening. Three secrets get the new values, one at a time."
+  open "https://github.com/$REPO/settings/secrets/actions" </dev/null >/dev/null 2>&1 || true
+  for NAME in NOTARY_APPLE_ID NOTARY_TEAM_ID NOTARY_PASSWORD; do
+    case "$NAME" in
+      NOTARY_APPLE_ID) VALUE="$EMAIL" ;;
+      NOTARY_TEAM_ID) VALUE="$TEAM" ;;
+      NOTARY_PASSWORD) VALUE="$APPPW" ;;
+    esac
+    printf '%s' "$VALUE" | pbcopy
+    go_on "Waiting for you: click the pencil next to $NAME; its new value is on the clipboard. Paste it, click Update secret, then press Return."
+  done
+  printf '' | pbcopy
+  say "Done. Tell Claude \"the notary secrets are fixed\": it will run the signed test build again."
+  exit 0
+fi
+
 if [ "${1:-}" = "--start-over" ]; then
   rm -rf "$DIR"
   say "Started over: the earlier request and its key are gone."
@@ -129,14 +206,7 @@ step "3 of 4: the app-specific password (lets the build machine send builds to A
 say "Apple's account page is opening. Sign in, then: Sign-In and Security > App-Specific Passwords >"
 line "the + button, name it  Guardian notary , and copy the password it shows (xxxx-xxxx-xxxx-xxxx)."
 open "https://account.apple.com/account/manage" || true
-APPPW=""
-while [ "${#APPPW}" -lt 16 ]; do
-  printf 'Waiting for you: paste it here and press Return (nothing appears as you paste; that is normal): '
-  read -r -s APPPW
-  printf '\n'
-  APPPW="$(printf '%s' "$APPPW" | tr -d ' ')"
-  [ "${#APPPW}" -ge 16 ] || say "That looks too short; it has four groups of four letters."
-done
+get_notary_login
 
 step "4 of 4: the five secrets on GitHub"
 say "GitHub's New secret page is opening (sign in if asked). Each name and each value is put on your"

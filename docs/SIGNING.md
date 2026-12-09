@@ -36,6 +36,11 @@ of the five names and values on your clipboard in turn. Nothing goes into your k
 working folder is deleted at the end. If it stops halfway, run it again: it picks up where it left
 off; `bash menubar/signing-setup.sh --start-over` begins from scratch. The Team ID is read from the certificate, so Part 1, step 2 is not needed this way.
 
+Before saving them, it asks Apple whether the Apple ID and app-specific password work, and asks
+again if Apple refuses them. If a release build later says "Invalid credentials" from Apple, only
+those need fixing: `bash menubar/signing-setup.sh --notary` checks a new pair with Apple and walks
+the three NOTARY_ secrets on GitHub's page.
+
 The same steps by hand follow, for reference.
 
 ## Part 2 by hand: the certificate (five minutes on a Mac)

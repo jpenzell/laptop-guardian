@@ -113,7 +113,13 @@ jobs:
           esac
           exit 0
           STUB
-          chmod +x "$T/bin/open" "$T/bin/pbcopy"
+          # Apple's notary check accepts only one password, so a wrong first try is asked again
+          cat > "$T/bin/xcrun" <<'STUB'
+          #!/bin/bash
+          case "$*" in *"--password abcd-efgh-ijkl-mnop"*) echo "No submission history."; exit 0 ;; esac
+          echo "Error: HTTP status code: 401. Invalid credentials. Username or password is incorrect."; exit 1
+          STUB
+          chmod +x "$T/bin/open" "$T/bin/pbcopy" "$T/bin/xcrun"
           after() { awk -v n="$1" 'f { print; exit } $0 == n { f = 1 }' "$CLIP"; }
           for case in start-over stopped-halfway; do
             echo "::group::$case"
@@ -122,9 +128,10 @@ jobs:
             if [ "$case" = start-over ]; then echo junk > "$GUARDIAN_SIGNING_DIR/key.pem"; ARG=--start-over; fi
             # stopped halfway: the key was made, the request never was (the first real run)
             if [ "$case" = stopped-halfway ]; then /usr/bin/openssl genrsa -out "$GUARDIAN_SIGNING_DIR/key.pem" 2048; fi
-            # answers: email, name, Return once the certificate is "downloaded", the app-specific
-            # password, then Return for each of the ten clipboard steps
-            { echo "test@example.com"; echo "Test Person"; echo; echo "abcd-efgh-ijkl-mnop"; for i in $(seq 10); do echo; done; } \
+            # answers: email, name, Return once the certificate is "downloaded", a wrong app-specific
+            # password, Return (keep the email), the right one, then Return for the ten clipboard steps
+            { echo "test@example.com"; echo "Test Person"; echo; echo "wrong-wrong-wrong-wrong"; echo
+              echo "abcd-efgh-ijkl-mnop"; for i in $(seq 10); do echo; done; } \
               | PATH="$T/bin:$PATH" bash menubar/signing-setup.sh $ARG
             test ! -e "$GUARDIAN_SIGNING_DIR" && test ! -e "$GUARDIAN_DESKTOP/Guardian.certSigningRequest"
             test "$(after NOTARY_TEAM_ID)" = "TEAM123456"
@@ -138,6 +145,14 @@ jobs:
             security delete-keychain "$KC"
             echo "::endgroup::"
           done
+          echo "::group::notary only"
+          rm -f "$CLIP"
+          { echo "test@example.com"; echo "team123456"; echo "wrong-wrong-wrong-wrong"; echo; echo "abcd-efgh-ijkl-mnop"
+            for i in $(seq 3); do echo; done; } | PATH="$T/bin:$PATH" bash menubar/signing-setup.sh --notary
+          test "$(sed -n 1p "$CLIP")" = "test@example.com"
+          test "$(sed -n 2p "$CLIP")" = "TEAM123456"
+          test "$(sed -n 3p "$CLIP")" = "abcd-efgh-ijkl-mnop"
+          echo "::endgroup::"
       - uses: actions/upload-artifact@v4
         if: matrix.os == 'macos-15'
         with:
