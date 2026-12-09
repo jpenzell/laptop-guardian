@@ -21,60 +21,90 @@ step() { printf '\n== %s\n' "$*"; }
 go_on() { printf '\n%s ' "${1:-Press Return when that is done.}"; read -r _; }
 fail() { printf '\n%s\n' "$*" >&2; exit 1; }
 
+if [ "${1:-}" = "--start-over" ]; then
+  rm -rf "$DIR"
+  say "Started over: the earlier request and its key are gone."
+fi
 mkdir -p "$DIR"
 chmod 700 "$DIR"
 KEY="$DIR/key.pem"
 CSR="$DIR/Guardian.certSigningRequest"
 P12="$DIR/guardian.p12"
+say "This takes about ten minutes. When it waits for you it says so; it is not stuck."
+line "Press Control-C to stop at any time. Running it again picks up where it left off;"
+line "  bash ~/laptop-guardian/menubar/signing-setup.sh --start-over   begins from scratch."
+
+apple_steps() {
+  say "Finder is showing the request (Guardian.certSigningRequest) and Apple's certificate page is"
+  line "opening in your browser (sign in there if it asks). On that page:"
+  line "  1. choose  Developer ID Application  and click Continue"
+  line "  2. if it asks which kind, choose the  G2 Sub-CA  one"
+  line "  3. Choose File: pick Guardian.certSigningRequest (the file Finder is showing), Continue"
+  line "  4. click Download (it lands in Downloads; leave it there)"
+  open -R "$CSR" </dev/null >/dev/null 2>&1 || true
+  open "https://developer.apple.com/account/resources/certificates/add" </dev/null >/dev/null 2>&1 || true
+}
+
+find_cer() {
+  # the newest .cer in Downloads that arrived after this Mac's request was made
+  find "$DL" -maxdepth 1 -name '*.cer' -newer "$KEY" -print 2>/dev/null </dev/null | while read -r f; do
+    printf '%s\t%s\n' "$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f")" "$f"; done | sort -rn | head -1 | cut -f2-
+}
 
 step "1 of 4: the certificate request"
 if [ -f "$DIR/email" ]; then
   EMAIL="$(cat "$DIR/email")"
 else
-  printf 'Your Apple ID email (the one you enrolled with): '
+  printf 'Type your Apple ID email (the one you enrolled with), then press Return: '
   read -r EMAIL
   [ -n "$EMAIL" ] || fail "An email is needed; run this again."
   printf '%s' "$EMAIL" > "$DIR/email"
 fi
-if [ ! -f "$KEY" ]; then
-  printf 'Your name, as Apple shows it on your developer account: '
+if [ ! -f "$KEY" ] || [ ! -s "$CSR" ]; then
+  printf 'Type your name as Apple shows it on your developer account, then press Return: '
   read -r NAME
-  "$SSL" genrsa -out "$KEY" 2048 2>/dev/null
-  chmod 600 "$KEY"
-  "$SSL" req -new -key "$KEY" -out "$CSR" -subj "/emailAddress=$EMAIL/CN=${NAME:-Guardian}/C=US"
-  say "Made the request: Finder is showing it (Guardian.certSigningRequest). Apple's certificate page"
-  line "is opening. There:"
-  line "  1. choose  Developer ID Application  and click Continue"
-  line "  2. if it asks which kind, choose the  G2 Sub-CA  one"
-  line "  3. Choose File: pick Guardian.certSigningRequest (the file Finder is showing), Continue"
-  line "  4. click Download (it lands in Downloads; leave it there)"
-  open -R "$CSR" || true
-  open "https://developer.apple.com/account/resources/certificates/add" || true
-else
-  say "The request was made on an earlier run; looking for the certificate Apple gave back."
+  if [ ! -f "$KEY" ]; then
+    "$SSL" genrsa -out "$KEY.new" 2048 </dev/null >/dev/null 2>&1 || fail "Could not make a key (openssl genrsa)."
+    mv "$KEY.new" "$KEY"
+    chmod 600 "$KEY"
+  fi
+  # stdin closed: openssl must never sit waiting for typed answers
+  "$SSL" req -new -key "$KEY" -out "$CSR.new" -subj "/emailAddress=$EMAIL/CN=${NAME:-Guardian}/C=US" </dev/null \
+    || fail "Could not make the certificate request (openssl req)."
+  mv "$CSR.new" "$CSR"
 fi
 
 step "2 of 4: the certificate"
-CER=""
-for try in 1 2 3 4; do
-  CER="$(find "$DL" -maxdepth 1 -name '*.cer' -newer "$KEY" -print 2>/dev/null | while read -r f; do
-           printf '%s\t%s\n' "$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f")" "$f"; done | sort -rn | head -1 | cut -f2-)"
-  [ -n "$CER" ] && break
-  if [ "$try" -lt 4 ]; then
-    go_on "When the certificate has downloaded, press Return."
+CER="$(find_cer)"
+if [ -z "$CER" ]; then
+  apple_steps
+  line "If macOS asks whether Terminal may use your Downloads folder, click Allow."
+fi
+tries=0
+while [ -z "$CER" ]; do
+  go_on "Waiting for you: when the certificate has downloaded, press Return."
+  CER="$(find_cer)"
+  tries=$((tries + 1))
+  if [ -z "$CER" ] && [ "$tries" -ge 2 ]; then
+    say "No new certificate in Downloads yet. If it went somewhere else, drag the .cer file into this"
+    printf '%s' "window and press Return; or just press Return to look in Downloads again: "
+    read -r DRAGGED
+    # a path dragged into Terminal arrives with a trailing space and backslashes before spaces
+    DRAGGED="$(printf '%s' "$DRAGGED" | sed -e 's/ *$//' -e "s/^'//" -e "s/'$//" -e 's/\\\(.\)/\1/g')"
+    if [ -n "$DRAGGED" ] && [ -f "$DRAGGED" ]; then
+      CER="$DRAGGED"
+    else
+      CER="$(find_cer)"
+      [ -n "$CER" ] || apple_steps
+    fi
+    tries=0
   fi
 done
-if [ -z "$CER" ]; then
-  printf 'Drag the downloaded .cer file into this window, then press Return: '
-  read -r CER
-  # a path dragged into Terminal arrives with a trailing space and backslashes before spaces
-  CER="$(printf '%s' "$CER" | sed -e 's/ *$//' -e "s/^'//" -e "s/'$//" -e 's/\\\(.\)/\1/g')"
-fi
 [ -f "$CER" ] || fail "No certificate file found. Run this again once it has downloaded."
 PEM="$DIR/cert.pem"
-"$SSL" x509 -inform DER -in "$CER" -out "$PEM" 2>/dev/null || "$SSL" x509 -in "$CER" -out "$PEM" \
+"$SSL" x509 -inform DER -in "$CER" -out "$PEM" </dev/null 2>/dev/null || "$SSL" x509 -in "$CER" -out "$PEM" </dev/null \
   || fail "$CER is not a certificate file."
-SUBJECT="$("$SSL" x509 -noout -subject -in "$PEM")"
+SUBJECT="$("$SSL" x509 -noout -subject -in "$PEM" </dev/null)"
 case "$SUBJECT" in
   *"Developer ID Application"*) ;;
   *) fail "That is not a Developer ID Application certificate ($SUBJECT). On Apple's page choose
@@ -88,9 +118,9 @@ TEAM="$(printf '%s' "$SUBJECT" | sed -n 's/.*(\([A-Z0-9]\{10\}\)).*/\1/p' | head
 [ -n "$TEAM" ] || fail "Could not read the Team ID from the certificate ($SUBJECT)."
 say "Certificate OK: $(printf '%s' "$SUBJECT" | sed -n 's/.*\(Developer ID Application: [^/,]*\).*/\1/p')"
 
-PASS="$("$SSL" rand -hex 16)"
-"$SSL" pkcs12 -export -inkey "$KEY" -in "$PEM" -name "Guardian Developer ID" -out "$P12" -passout "pass:$PASS"
-"$SSL" pkcs12 -in "$P12" -passin "pass:$PASS" -noout 2>/dev/null || fail "Could not make the signing file."
+PASS="$("$SSL" rand -hex 16 </dev/null)"
+"$SSL" pkcs12 -export -inkey "$KEY" -in "$PEM" -name "Guardian Developer ID" -out "$P12" -passout "pass:$PASS" </dev/null
+"$SSL" pkcs12 -in "$P12" -passin "pass:$PASS" -noout </dev/null 2>/dev/null || fail "Could not make the signing file."
 
 step "3 of 4: the app-specific password (lets the build machine send builds to Apple to check)"
 say "Apple's account page is opening. Sign in, then: Sign-In and Security > App-Specific Passwords >"
@@ -98,7 +128,7 @@ line "the + button, name it  Guardian notary , and copy the password it shows (x
 open "https://account.apple.com/account/manage" || true
 APPPW=""
 while [ "${#APPPW}" -lt 16 ]; do
-  printf 'Paste it here (it will not show on screen) and press Return: '
+  printf 'Waiting for you: paste it here and press Return (nothing appears as you paste; that is normal): '
   read -r -s APPPW
   printf '\n'
   APPPW="$(printf '%s' "$APPPW" | tr -d ' ')"
@@ -122,7 +152,7 @@ for NAME in DEVELOPER_ID_P12 DEVELOPER_ID_P12_PASSWORD NOTARY_APPLE_ID NOTARY_TE
     NOTARY_PASSWORD) VALUE="$APPPW" ;;
   esac
   printf '%s' "$NAME" | pbcopy
-  go_on "Secret $n of 5: its name, $NAME, is on the clipboard. Paste it into Name, then press Return."
+  go_on "Waiting for you. Secret $n of 5: its name, $NAME, is on the clipboard. Paste it into Name, then press Return."
   printf '%s' "$VALUE" | pbcopy
   if [ "$n" -lt 5 ]; then
     go_on "Its value is on the clipboard. Paste it into Secret, click Add secret, click New repository secret, then press Return."

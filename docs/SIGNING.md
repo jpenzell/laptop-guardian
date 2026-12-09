@@ -24,7 +24,7 @@ certificate lives on your own Mac's disk beyond the day you create it.
 In Terminal:
 
 ```
-cd ~/laptop-guardian && python3 guardian.py update && bash menubar/signing-setup.sh
+cd ~/laptop-guardian && python3 guardian.py update; bash menubar/signing-setup.sh
 ```
 
 It asks for your Apple ID email and your name, makes the certificate request and opens Apple's
@@ -34,7 +34,7 @@ this Mac's request, opens Apple's account page for the app-specific password (Pa
 paste it into Terminal, where it does not show), then opens GitHub's New secret page and puts each
 of the five names and values on your clipboard in turn. Nothing goes into your keychain, and its
 working folder is deleted at the end. If it stops halfway, run it again: it picks up where it left
-off. The Team ID is read from the certificate, so Part 1, step 2 is not needed this way.
+off; `bash menubar/signing-setup.sh --start-over` begins from scratch. The Team ID is read from the certificate, so Part 1, step 2 is not needed this way.
 
 The same steps by hand follow, for reference.
 
