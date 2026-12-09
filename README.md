@@ -47,8 +47,8 @@ things on its own, or only tell you), sets up its helper and puts a shield in th
 No Terminal. It needs Apple's Command Line Tools for the helper's Python; if they are
 missing, macOS offers to install them, and you open Guardian again afterwards. To update,
 the shield says when a newer Guardian is out and opens its download page; drag the new one
-over the old one. (If that page is empty, the first signed download has not been published
-yet; use the source install below until it is.)
+over the old one. Releases are signed with a Developer ID and notarized by Apple, so macOS
+opens them without a warning.
 
 **Or from the source,** one line, on a Mac (this is the way to follow day-to-day changes and
 to change the code):
@@ -152,9 +152,9 @@ does not give two shields. If its helper is not running, the menu says so and ha
 Updating never takes the shield away: the new one is built first, and if that fails the one
 you have stays and the update says so.
 
-The downloaded app needs no Terminal at all. Whether macOS opens it without complaint
-depends on the release being signed with an Apple Developer ID; [docs/SIGNING.md](docs/SIGNING.md)
-has the steps, and an unsigned release says so on its page.
+The downloaded app needs no Terminal at all. Releases are signed with an Apple Developer ID
+and notarized, so macOS opens them without complaint; [docs/SIGNING.md](docs/SIGNING.md) has
+how the signing is set up.
 
 ## How is it doing? (the status page)
 
