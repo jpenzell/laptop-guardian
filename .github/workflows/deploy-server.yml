@@ -38,4 +38,5 @@ jobs:
         run: npx --yes wrangler@3.99.0 deploy
       - name: No Cloudflare token yet
         if: env.CLOUDFLARE_API_TOKEN == ''
-        run: echo "::notice::Tests passed. Not deployed: the CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets are not set (docs/BETA.md)."
+        run: |
+          echo "::notice::Tests passed. Not deployed yet; the CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets are not set (docs/BETA.md)."
