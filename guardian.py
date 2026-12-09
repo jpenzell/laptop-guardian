@@ -5311,6 +5311,11 @@ def render_report(hours: float) -> str:
         lines.append("## Disk (what the free space was spent on)")
         lines += ["- " + ln.strip() for ln in scratch.render_ledger_diff(scratch.ledger_diff(base, entries[-1]))]
         lines.append("")
+    if entries:
+        import scratch
+        lines.append("## Disk now (the biggest places measured)")
+        lines += ["- " + ln.strip() for ln in scratch.render_ledger_biggest(entries[-1])]
+        lines.append("")
     refreshes = [e for e in read_events(hours) if e.get("kind") == "refresh"
                  and e.get("phase") in ("done", "aborted", "declined", "queued", "cancelled", "expired", "extended")]
     if refreshes:

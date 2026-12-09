@@ -5,6 +5,12 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## Unreleased
+
+- The status page lists the biggest places on the disk right now ("Disk now"), each catch-all
+  row with its biggest folders. 1.3.1 only named a folder when it grew between two snapshots,
+  so the Air at 13.9 GB free (floor 20) still could not say where its space had gone.
+
 ## 1.3.1 (2026-12-07)
 
 - The disk report names the folder. The first real Mac lost 22.7 GB to "Other Application

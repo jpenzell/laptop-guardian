@@ -431,6 +431,24 @@ def render_ledger_diff(diff: dict, min_mb: int = 100, top: int = 8) -> list:
     return lines
 
 
+def render_ledger_biggest(entry: dict, top: int = 8, min_mb: int = 1024) -> list:
+    """The biggest places in one ledger entry, each catch-all row with its biggest folders, so a
+    full disk can be explained without waiting for it to change again."""
+    gb = lambda mb: f"{mb / 1024:.1f} GB"
+    rows = sorted(((n, mb) for n, mb in (entry.get("items") or {}).items() if mb >= min_mb), key=lambda t: -t[1])[:top]
+    lines = [f"measured {entry['ts'][5:16].replace('T', ' ')}" + (
+        f", {entry['free_gb']} GB free" if entry.get("free_gb") is not None else "")]
+    for name, mb in rows:
+        lines.append(f"    {gb(mb):>8}  {name}")
+        parts = (entry.get("parts") or {}).get(name)
+        if parts:
+            big = sorted(parts.items(), key=lambda t: -t[1])[:4]
+            lines.append("               biggest inside it: " + ", ".join(f"{c} {gb(v)}" for c, v in big))
+    if not rows:
+        lines.append(f"    nothing measured holds {gb(min_mb)} or more")
+    return lines
+
+
 def local_snapshots() -> list:
     """Time Machine local snapshots hold 'purgeable' space that still blocks swap growth."""
     if not IS_MAC or not shutil.which("tmutil"):

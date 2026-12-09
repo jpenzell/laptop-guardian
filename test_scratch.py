@@ -232,6 +232,19 @@ class ScratchTests(unittest.TestCase):
         same = scratch.render_ledger_diff(scratch.ledger_diff(old, old))
         self.assertIn("nothing measured changed", "\n".join(same))
 
+    def test_the_biggest_places_are_listed_with_what_is_inside_the_catch_all_rows(self):
+        rows = [{"name": "Other Application Support", "mb": 23000,
+                 "parts": {"BigApp": 18000, "Google": 3000, "Small": 900}},
+                {"name": "Chrome caches", "mb": 1600}, {"name": "Codex sessions", "mb": 300}]
+        entry = scratch.ledger_entry(rows, [{"name": "Swap files", "mb": 6144}], 13.9, 1_000_000)
+        text = "\n".join(scratch.render_ledger_biggest(entry))
+        self.assertIn("13.9 GB free", text)
+        self.assertIn("22.5 GB  Other Application Support", text)
+        self.assertIn("biggest inside it: BigApp 17.6 GB, Google 2.9 GB, Small 0.9 GB", text)
+        self.assertIn("6.0 GB  Swap files", text)
+        self.assertNotIn("Codex sessions", text, "under 1 GB is left out")
+        self.assertLess(text.index("Other Application Support"), text.index("Swap files"))
+
     def test_tmutil_listing_parses(self):
         out = ("Snapshots for disk /:\n"
                "com.apple.TimeMachine.2026-11-09-120000.local\n"
