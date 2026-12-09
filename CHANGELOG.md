@@ -5,8 +5,22 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
-## Unreleased
+## 1.4.0 (2026-12-09)
 
+- **Beta feedback.** *Send feedback…* under This Mac's Guardian: a note, an optional reply
+  address, a look at exactly what will be sent, then Send. Goes to Guardian's own server
+  (`server/`, a Cloudflare Worker with a dashboard at `/admin`).
+- **Opt-in daily health summary.** Asked once, an hour after the helper starts; a tick in the
+  same menu turns it on or off. Anonymous: a random id, the Mac model, the day's numbers and the
+  biggest apps by name and size; paths and email addresses are removed. docs/PRIVACY.md lists
+  every field.
+- **One-click updates for the downloaded app.** *Update Guardian* now downloads the new release,
+  checks Apple's notarization, the developer team and the version, swaps the app and restarts
+  it. Anything doubtful leaves the old app and opens the download page as before.
+- **Refreshes on small Macs.** The size from which ChatGPT or Claude is worth refreshing is now
+  at most 35% of the Mac's memory (never below 2.5 GB): 2.8 GB on an 8 GB Mac. The Air spent 67%
+  of a day under memory pressure with ChatGPT at 2.8-3.8 GB while the floor was 6 GB, and
+  Guardian did nothing all day. The status page also says why each app was last not refreshed.
 - The status page lists the biggest places on the disk right now ("Disk now"), each catch-all
   row with its biggest folders. 1.3.1 only named a folder when it grew between two snapshots,
   so the Air at 13.9 GB free (floor 20) still could not say where its space had gone.

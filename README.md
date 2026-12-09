@@ -46,9 +46,9 @@ open it, drag Guardian into Applications, open Guardian. It asks one question (f
 things on its own, or only tell you), sets up its helper and puts a shield in the menu bar.
 No Terminal. It needs Apple's Command Line Tools for the helper's Python; if they are
 missing, macOS offers to install them, and you open Guardian again afterwards. To update,
-the shield says when a newer Guardian is out and opens its download page; drag the new one
-over the old one. Releases are signed with a Developer ID and notarized by Apple, so macOS
-opens them without a warning.
+the shield says when a newer Guardian is out, and one click installs it. Releases are signed with a Developer ID and notarized by Apple, so
+macOS opens them without a warning. *Send feedback…* under This Mac's Guardian reaches its maker;
+an anonymous daily health summary is sent only if you say yes ([what is sent](docs/PRIVACY.md)).
 
 **Or from the source,** one line, on a Mac (this is the way to follow day-to-day changes and
 to change the code):

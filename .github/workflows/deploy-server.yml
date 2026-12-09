@@ -1,0 +1,41 @@
+name: Beta server
+
+# Tests the beta server (server/) and deploys it to Cloudflare. Needs two repository secrets:
+# CLOUDFLARE_API_TOKEN (a token allowed to edit Workers and D1) and CLOUDFLARE_ACCOUNT_ID.
+# Without them it only runs the tests. docs/BETA.md has the steps.
+
+on:
+  push:
+    branches: [main]
+    paths: ["server/**", ".github/workflows/deploy-server.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: server
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Tests
+        run: node test.mjs
+      - name: Database tables
+        if: env.CLOUDFLARE_API_TOKEN != ''
+        run: npx --yes wrangler@3.99.0 d1 execute guardian-beta --remote --file schema.sql
+      - name: Deploy
+        if: env.CLOUDFLARE_API_TOKEN != ''
+        run: npx --yes wrangler@3.99.0 deploy
+      - name: No Cloudflare token yet
+        if: env.CLOUDFLARE_API_TOKEN == ''
+        run: echo "::notice::Tests passed. Not deployed: the CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets are not set (docs/BETA.md)."

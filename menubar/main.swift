@@ -87,6 +87,7 @@ struct GState {
     var advanced = false            // Basic shows what a non-technical owner needs; Advanced shows everything
     var updateBehind = 0            // how many published changes this Mac does not have yet
     var updateRemote = ""
+    var updateText = ""
     var version = ""
     var extra: [Action] = []        // entries the helper lists for "This Mac's Guardian"; busy = ticked, warning = asked first
 
@@ -160,6 +161,7 @@ func loadState(_ url: URL) -> GState? {
     s.advanced = (d["advanced"] as? Bool) ?? false
     s.updateBehind = Int(num(d["update_behind"]) ?? 0)
     s.updateRemote = d["update_remote"] as? String ?? ""
+    s.updateText = d["update_text"] as? String ?? ""
     s.version = d["version"] as? String ?? ""
     for a in d["menu_extra"] as? [[String: Any]] ?? [] {
         guard let id = a["id"] as? String else { continue }
@@ -1021,10 +1023,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let n = s.updateBehind
             let row = ClosureItem("Update Guardian (\(n) new change\(n == 1 ? "" : "s"))\u{2026}") { [weak self] in
                 guard let me = self else { return }
-                if me.confirm("Update Guardian?",
-                              "Guardian fetches the newest version, runs its tests on this Mac, rebuilds this menu bar "
-                                  + "app and restarts its helper. It takes a minute or two and nothing you are doing "
-                                  + "is interrupted.", button: "Update") {
+                let text = s.updateText.isEmpty
+                    ? "Guardian fetches the newest version, runs its tests on this Mac, rebuilds this menu bar "
+                        + "app and restarts its helper. It takes a minute or two and nothing you are doing "
+                        + "is interrupted."
+                    : s.updateText
+                if me.confirm("Update Guardian?", text, button: "Update") {
                     me.send("update", note: "Updating Guardian (a minute or two)...")
                 }
             }

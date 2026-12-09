@@ -1,0 +1,14 @@
+# Guardian beta server. Deployed by .github/workflows/deploy-server.yml on every push to server/.
+name = "guardian-beta"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+workers_dev = true
+
+[vars]
+# SHA-256 of the dashboard password (the password itself is not in this repository).
+ADMIN_SHA256 = "1d03d04c2add5d06e5850c07c36862c62cdbe85a64f159e25f646ad837816987"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "guardian-beta"
+database_id = "c9b488e5-e031-4ea9-9e27-812167139b8b"

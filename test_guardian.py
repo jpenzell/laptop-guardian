@@ -3394,6 +3394,19 @@ class ClaudeLeverTests(unittest.TestCase):
         self.assertIn("acts at 6GB", g.refresh_due("ask", self.grp(4500, key="ChatGPT"), calm, self.cfg, {}, 1e6,
                                                    app="ChatGPT"))
 
+    def test_on_a_small_mac_the_floor_is_a_share_of_its_memory(self):
+        rcfg = self.cfg["refresh"]
+        self.assertEqual(g.refresh_min_mb(rcfg, "ChatGPT", 8192), int(0.35 * 8 * 1024))      # 2.8 GB
+        self.assertEqual(g.refresh_min_mb(rcfg, "Claude", 8192), int(0.35 * 8 * 1024))
+        self.assertEqual(g.refresh_min_mb(rcfg, "ChatGPT", 16384), int(0.35 * 16 * 1024))    # 5.6 GB
+        self.assertEqual(g.refresh_min_mb(rcfg, "Claude", 16384), 4 * 1024)
+        self.assertEqual(g.refresh_min_mb(rcfg, "ChatGPT", 32768), 6 * 1024)
+        self.assertEqual(g.refresh_min_mb(rcfg, "ChatGPT", 4096), int(2.5 * 1024), "never below the floor")
+        air = dict(sample(level=2, free=10), mem_total_mb=8192)       # the Air on 9 Dec: ChatGPT 3.6 GB
+        self.assertEqual(g.refresh_due("auto", self.grp(3700, key="ChatGPT"), air, self.cfg, {}, 1e6, app="ChatGPT"), "")
+        self.assertIn("acts at 2.8GB", g.refresh_due("auto", self.grp(2500, key="ChatGPT"), air, self.cfg, {}, 1e6,
+                                                    app="ChatGPT"))
+
     def test_idle_virtual_machine_is_due_even_when_memory_is_calm_and_the_app_is_small(self):
         rcfg = self.cfg["refresh"]
         self.assertTrue(g.vm_idle(rcfg, self.grp(3000, vm_mb=2800), 7 * 3600))
@@ -3921,6 +3934,223 @@ class AppInstallTests(unittest.TestCase):
             raise e
         none = g.release_check(fetch=no_release_yet)
         self.assertEqual((none["behind"], none["error"]), (0, None), "no release published yet is not an error")
+
+
+class BetaTests(unittest.TestCase):
+    """Feedback and the opt-in daily summary: what leaves the Mac, and when."""
+
+    def setUp(self):
+        self.cfg = g.deep_merge(g.load_config(g.Path("/nonexistent")), {"beta": {"server": "https://beta.example"}})
+        self.tmp = g.Path(tempfile.mkdtemp(dir=SANDBOX))
+        self.saved = (g.LOG_DIR, g.EVENTS_PATH, g.SAMPLES_PATH, g.HOME, g.CONFIG_DIR)
+        g.LOG_DIR, g.EVENTS_PATH, g.SAMPLES_PATH = self.tmp, self.tmp / "events.jsonl", self.tmp / "samples.tsv"
+        g.HOME = self.tmp / "Users" / "dad"
+        g.CONFIG_DIR = self.tmp / "config"
+        g.HOME.mkdir(parents=True)
+        g._header_checked.discard(str(g.SAMPLES_PATH))
+
+    def tearDown(self):
+        g.LOG_DIR, g.EVENTS_PATH, g.SAMPLES_PATH, g.HOME, g.CONFIG_DIR = self.saved
+
+    def state(self, **extra):
+        st = {"mem_total_mb": 8192, "disk_free_gb": 13.9, "disk_floor_gb": 20, "swap_used_mb": 6300,
+              "top": [{"key": "ChatGPT", "gb": 3.6, "n": 9}, {"key": "Microsoft Teams", "gb": 2.4, "n": 6}],
+              "issues": [{"title": f"Only 14 GB of disk is free ({g.HOME}/Documents)"}],
+              "refresh_why": {"ChatGPT": "waiting: you are at the keyboard"}}
+        st.update(extra)
+        g.state_path().write_text(json.dumps(st))
+
+    def test_the_install_id_is_random_and_kept(self):
+        a = g.install_id()
+        self.assertRegex(a, r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+        self.assertEqual(g.install_id(), a)
+
+    def test_redact_removes_the_account_name_and_email(self):
+        line = f"OSError: {g.HOME}/Library/x.json and /Users/someone/y; mail josh.p+x@example.co.uk"
+        out = g.redact(line)
+        self.assertNotIn("dad", out)
+        self.assertNotIn("someone", out)
+        self.assertNotIn("example.co.uk", out)
+        self.assertIn("~/Library/x.json", out)
+        self.assertIn("[email]", out)
+
+    def test_the_summary_says_how_the_mac_did_and_nothing_personal(self):
+        self.state()
+        with g.EVENTS_PATH.open("a") as f:
+            f.write(json.dumps({"ts": g.datetime.now().isoformat(timespec="seconds"), "kind": "error", "job": "dialog",
+                                "error": f"cannot read {g.HOME}/Desktop/secret plan.txt"}) + "\n")
+        p = g.health_payload(self.cfg)
+        self.assertEqual(p["install"], g.install_id())
+        self.assertEqual(p["version"], g.VERSION)
+        self.assertEqual(p["ram_gb"], 8)
+        self.assertEqual(p["top"][0], ["ChatGPT", 3.6])
+        self.assertEqual(p["refresh_why"], {"ChatGPT": "waiting: you are at the keyboard"})
+        self.assertIn("samples", p["day"])
+        text = json.dumps(p)
+        self.assertNotIn(str(g.HOME), text)
+        self.assertNotIn("dad", text)
+        self.assertIn("~/Desktop", text, "the error's kind stays readable; the account name does not")
+
+    def test_the_daily_summary_only_goes_when_the_owner_said_yes(self):
+        now = g.time.time()
+        self.assertFalse(g.beta_checkin_due(self.cfg, now), "not asked yet: nothing is sent")
+        no = g.deep_merge(self.cfg, {"beta": {"share": False}})
+        self.assertFalse(g.beta_checkin_due(no, now))
+        yes = g.deep_merge(self.cfg, {"beta": {"share": True}})
+        self.assertTrue(g.beta_checkin_due(yes, now))
+        self.assertFalse(g.beta_checkin_due(g.deep_merge(yes, {"beta": {"server": ""}}), now), "no server, nothing sent")
+        self.state()
+        sent = []
+
+        class Resp:
+            def __init__(self, body): self.body = body
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return self.body
+
+        def urlopen(req, timeout=0):
+            sent.append((req.full_url, json.loads(req.data)))
+            return Resp(b'{"ok": true}')
+        self.assertTrue(g.beta_checkin(yes, urlopen=urlopen))
+        self.assertEqual(sent[0][0], "https://beta.example/v1/checkin")
+        self.assertEqual(sent[0][1]["install"], g.install_id())
+        self.assertFalse(g.beta_checkin_due(yes, g.time.time()), "once a day")
+        self.assertTrue(g.beta_checkin_due(yes, g.time.time() + 21 * 3600))
+
+    def test_asked_once_after_an_hour_and_again_a_week_after_not_now(self):
+        now = 10 ** 9
+        self.assertFalse(g.beta_ask_due(self.cfg, now, now - 600), "not in the first hour")
+        self.assertTrue(g.beta_ask_due(self.cfg, now, now - 4000))
+        later = g.deep_merge(self.cfg, {"beta": {"asked": now - 86400}})
+        self.assertFalse(g.beta_ask_due(later, now, now - 4000))
+        self.assertTrue(g.beta_ask_due(g.deep_merge(self.cfg, {"beta": {"asked": now - 8 * 86400}}), now, now - 4000))
+        self.assertFalse(g.beta_ask_due(g.deep_merge(self.cfg, {"beta": {"share": False}}), now, now - 4000))
+        self.assertFalse(g.beta_ask_due(g.deep_merge(self.cfg, {"beta": {"server": ""}}), now, now - 4000))
+
+    def test_feedback_shows_what_is_sent_and_sends_only_on_send(self):
+        self.state()
+        texts = iter([("Next", "Teams, Chrome and ChatGPT made it crawl"), ("Next", "")])
+        answers = iter(["Show what is sent", "Send"])
+        shown, posted = [], []
+        msg, ok = g.feedback_flow(self.cfg, ask=lambda *a, **k: next(answers), ask_txt=lambda *a, **k: next(texts),
+                                  show=shown.append, post=lambda p: (posted.append(p), (True, "sent"))[1])
+        self.assertTrue(ok)
+        self.assertIn("sent", msg)
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0]["note"], "Teams, Chrome and ChatGPT made it crawl")
+        self.assertIsNone(posted[0]["contact"])
+        self.assertEqual(json.loads(shown[0]), posted[0], "what was shown is exactly what was sent")
+        cancelled = []
+        msg, ok = g.feedback_flow(self.cfg, ask=lambda *a, **k: "Cancel",
+                                  ask_txt=lambda *a, **k: ("Next", "hello"), show=shown.append,
+                                  post=lambda p: (cancelled.append(p), (True, ""))[1])
+        self.assertEqual(cancelled, [])
+        self.assertEqual(msg, "Feedback not sent.")
+        msg, ok = g.feedback_flow(self.cfg, ask_txt=lambda *a, **k: ("Next", "   "),
+                                  post=lambda p: (cancelled.append(p), (True, ""))[1])
+        self.assertEqual(cancelled, [], "an empty note is not sent")
+
+    def test_the_text_dialog_answer_keeps_commas(self):
+        self.assertEqual(g.parse_text_dialog("button returned:Next, text returned:slow, then fast, gave up:false\n"),
+                         ("Next", "slow, then fast"))
+        self.assertEqual(g.parse_text_dialog("button returned:Next, text returned:x, gave up:true"), ("", ""))
+
+    def test_the_menu_offers_feedback_and_the_switch_only_with_a_server(self):
+        ids = [(e["id"], e["args"].get("key")) for e in g.menu_extra(self.cfg)]
+        self.assertIn(("feedback", None), ids)
+        self.assertIn(("set", "share"), ids)
+        bare = g.deep_merge(self.cfg, {"beta": {"server": ""}})
+        self.assertNotIn(("feedback", None), [(e["id"], e["args"].get("key")) for e in g.menu_extra(bare)])
+        self.assertEqual(g.MENU_SETTINGS["share"][True], {"beta": {"share": True}})
+
+
+class AppUpdateTests(unittest.TestCase):
+    """One click from "a newer Guardian is out" to running it, for a downloaded app."""
+
+    def setUp(self):
+        import plistlib
+        self.plistlib = plistlib
+        self.tmp = g.Path(tempfile.mkdtemp(dir=SANDBOX))
+        self.app = self.tmp / "Applications" / "Guardian.app"
+        self.make_app(self.app, g.VERSION, "old")
+        self.calls = []
+        self.team = {"old": "ABCDE12345", "new": "ABCDE12345"}
+        self.spctl = "accepted\nsource=Notarized Developer ID\n"
+        self.new_version = "9.9.9"
+        self.chk = {"behind": 1, "remote": "v9.9.9", "dmg": "https://example/Guardian.dmg"}
+
+    def make_app(self, path, version, marker):
+        (path / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
+        (path / "Contents" / "Info.plist").write_bytes(self.plistlib.dumps({"CFBundleShortVersionString": version}))
+        (path / "Contents" / "MacOS" / "Guardian").write_text(marker)
+
+    def run_fake(self, cmd, timeout=0):
+        self.calls.append(cmd)
+        if cmd[:2] == ["hdiutil", "attach"]:
+            self.make_app(g.Path(cmd[cmd.index("-mountpoint") + 1]) / "Guardian.app", self.new_version, "new")
+            return 0, ""
+        if cmd[:2] == ["codesign", "-dv"]:
+            which = "new" if "/mnt/" in cmd[-1] else "old"
+            return 0, f"Executable=x\nTeamIdentifier={self.team[which]}\n"
+        if cmd[0] == "spctl":
+            return (0 if "accepted" in self.spctl else 3), self.spctl
+        if cmd[0] == "ditto":
+            shutil.copytree(cmd[1], cmd[2])
+            return 0, ""
+        return 0, ""
+
+    def update(self, **kw):
+        return g.app_update_in_place(self.chk, app=self.app, run=self.run_fake,
+                                     download=lambda url, dest: dest.write_bytes(b"dmg"), relaunch=False, **kw)
+
+    def marker(self):
+        return (self.app / "Contents" / "MacOS" / "Guardian").read_text()
+
+    def test_a_checked_newer_app_replaces_the_old_one(self):
+        rec = self.update()
+        self.assertTrue(rec["ok"], rec)
+        self.assertEqual(self.marker(), "new")
+        self.assertEqual(sorted(p.name for p in self.app.parent.iterdir()), ["Guardian.app"], "nothing left behind")
+        self.assertTrue(any(c[:2] == ["hdiutil", "detach"] for c in self.calls), "the disk image is closed again")
+
+    def test_a_different_developer_is_refused_and_the_old_app_stays(self):
+        self.team["new"] = "ZZZZZ99999"
+        rec = self.update()
+        self.assertFalse(rec["ok"])
+        self.assertIn("same developer", rec["why"])
+        self.assertEqual(self.marker(), "old")
+        self.assertTrue(any(c[:2] == ["hdiutil", "detach"] for c in self.calls))
+
+    def test_an_app_apple_has_not_approved_is_refused(self):
+        self.spctl = "rejected\nsource=no usable signature\n"
+        rec = self.update()
+        self.assertFalse(rec["ok"])
+        self.assertIn("Apple", rec["why"])
+        self.assertEqual(self.marker(), "old")
+
+    def test_an_older_or_same_version_is_refused(self):
+        self.new_version = g.VERSION
+        rec = self.update()
+        self.assertFalse(rec["ok"])
+        self.assertIn("not a newer one", rec["why"])
+        self.assertEqual(self.marker(), "old")
+
+    def test_no_disk_image_in_the_release_means_the_download_page(self):
+        self.chk["dmg"] = None
+        self.assertIn("no Guardian.dmg", self.update()["why"])
+        self.assertEqual(self.calls, [])
+
+    def test_the_team_is_read_from_codesign(self):
+        self.assertEqual(g.app_team(self.app, run=lambda c: (0, "Identifier=x\nTeamIdentifier=ABCDE12345\n")), "ABCDE12345")
+        self.assertEqual(g.app_team(self.app, run=lambda c: (0, "TeamIdentifier=not set\n")), "")
+
+    def test_the_release_check_finds_the_disk_image(self):
+        data = {"tag_name": "v9.9.9", "html_url": "https://github.com/x/releases/tag/v9.9.9",
+                "assets": [{"name": "notes.txt", "browser_download_url": "a"},
+                           {"name": "Guardian.dmg", "browser_download_url": "https://github.com/x/Guardian.dmg"}]}
+        chk = g.release_check(fetch=lambda url: data)
+        self.assertEqual(chk["dmg"], "https://github.com/x/Guardian.dmg")
+        self.assertEqual(chk["behind"], 1)
 
 
 if __name__ == "__main__":

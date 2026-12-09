@@ -44,7 +44,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -68,6 +68,7 @@ APPS_LINK = Path("/Applications/Guardian.app")
 APP_SUPPORT = HOME / "Library" / "Application Support" / "Guardian"
 CODE_DIR = APP_SUPPORT / "code"
 GITHUB_REPO = "jpenzell/laptop-guardian"
+BETA_SERVER = ""
 HELPER_FILES = ("guardian.py", "scratch.py", "archive.py", "guardian_mcp.py", "LICENSE")
 
 
@@ -168,6 +169,12 @@ DEFAULT_CONFIG = {
         # per-app floors. Claude's virtual machine (Cowork) alone held 2.8 GB for days on an
         # 8 GB Mac, and only quitting the app gives it back, so Claude acts sooner.
         "min_gb_apps": {"Claude": 4},
+        # On a small Mac those floors are never reached: the Air (8 GB) spent 67% of a day under
+        # memory pressure with ChatGPT at 2.8-3.8 GB, Teams 2.4 GB, Claude 1.7 GB, and Guardian did
+        # nothing all day. So the floor is also at most this share of the RAM (never below
+        # min_gb_floor): 2.8 GB on 8 GB, 5.6 GB on 16 GB, the fixed floors above from 18 GB up.
+        "min_ram_share": 0.35,
+        "min_gb_floor": 2.5,
         # An app whose virtual machine holds this much while its agent has been idle this long
         # is worth refreshing even when memory is not tight right now: the machine sits there
         # until the next crunch. (Claude 5.5 GB of which 2.8 GB its VM, 17 Nov, "no lever".)
@@ -272,6 +279,10 @@ DEFAULT_CONFIG = {
     # default), so the owner, or an assistant that cannot reach this Mac, can see how Guardian is
     # doing on every Mac from anywhere. Written only, never read back. Off until `mirror on`.
     "mirror": {"enabled": False, "folder": "", "hours": 1},
+    # Beta: "Send feedback..." and, only if the owner says yes, one anonymous health summary a
+    # day, to Guardian's own small server (docs/PRIVACY.md lists every field). share: None until
+    # the owner has been asked.
+    "beta": {"server": BETA_SERVER, "share": None, "asked": 0.0, "checkin_hours": 20},
     "ai": {
         "command": "auto",
         "auto_after_episodes": 3,
@@ -1697,9 +1708,14 @@ def last_slow_from_events(hours: float = 3) -> float:
                or [0.0])
 
 
-def refresh_min_mb(rcfg: dict, app: str = "") -> int:
-    gb = (rcfg.get("min_gb_apps") or {}).get(app, rcfg["min_gb"])
-    return int(float(gb) * 1024)
+def refresh_min_mb(rcfg: dict, app: str = "", total_mb: float = 0) -> int:
+    """The size from which an app is worth refreshing: its fixed floor, but on a small Mac at
+    most min_ram_share of the memory (and never below min_gb_floor)."""
+    gb = float((rcfg.get("min_gb_apps") or {}).get(app, rcfg["min_gb"]))
+    share = rcfg.get("min_ram_share")
+    if share and total_mb:
+        gb = min(gb, max(float(rcfg.get("min_gb_floor", 2.5)), float(share) * total_mb / 1024))
+    return int(gb * 1024)
 
 
 def vm_idle(rcfg: dict, grp, activity_age_s) -> bool:
@@ -1716,9 +1732,9 @@ def refresh_due(mode: str, grp, sample: dict, cfg: dict, st: dict, now: float, l
         return "set to never"
     if grp is None:
         return "not running"
-    floor_mb = refresh_min_mb(rcfg, app or grp.get("key", ""))
+    floor_mb = refresh_min_mb(rcfg, app or grp.get("key", ""), sample.get("mem_total_mb") or 0)
     if grp["rss_mb"] < floor_mb and not vm_is_idle:
-        return f"only {grp['rss_mb'] / 1024:.1f}GB (acts at {floor_mb / 1024:g}GB)"
+        return f"only {grp['rss_mb'] / 1024:.1f}GB (acts at {round(floor_mb / 1024, 1):g}GB)"
     if rcfg["only_under_pressure"] and not under_pressure(sample, cfg) \
             and not outgrown_after_slow(grp, sample, cfg, last_slow, now) and not vm_is_idle:
         return "no memory pressure"
@@ -2044,6 +2060,11 @@ def refresh_state_from_events(hours: float = 48) -> dict:
     return state
 
 
+# Why each app was last not refreshed, for the status page: on the Air a whole day went by under
+# pressure with "things Guardian did: 0" and nothing said which rule had held it back.
+REFRESH_WHY = {}
+
+
 def refresh_tick(cfg: dict, snap: dict, state: dict, background, now: float, ops=None, dry_run: bool = False,
                  last_slow: float = 0.0):
     """Called once per sample. Cheap checks first; the dialog and the refresh run on the worker.
@@ -2066,13 +2087,16 @@ def refresh_tick(cfg: dict, snap: dict, state: dict, background, now: float, ops
         if grp and grp.get("vm_mb", 0) >= float(rcfg.get("vm_idle_gb", 2)) * 1024:
             age = ops.activity_age(app, cfg)
             idle_vm = vm_idle(rcfg, grp, age)
-        if refresh_due(mode, grp, snap["sample"], cfg, st, now, last_slow, app=app, vm_is_idle=idle_vm):
+        why_not = refresh_due(mode, grp, snap["sample"], cfg, st, now, last_slow, app=app, vm_is_idle=idle_vm)
+        if why_not:
+            REFRESH_WHY[app] = why_not
             continue
         st["next_check"] = now + 120
         if mode == "auto" and cfg["mode"] != "act":
             mode = "ask"                      # acting unasked is for act mode only
         age = ops.activity_age(app, cfg) if age is None else age
         verdict, why = refresh_decide(mode, rcfg, age, ops.front_app() == app, ops.user_idle())
+        REFRESH_WHY[app] = f"waiting: {why}" if verdict == "wait" else f"{verdict}: {why}"
         if verdict == "wait":
             if why == TYPING:
                 st["next_check"] = now + 10       # a pause is short: look again at the next sample
@@ -4003,7 +4027,8 @@ def build_issues(cfg: dict, snap: dict, menu: dict) -> list:
                                   "it asks you what to do.",
                         "action": {"id": "refresh_cancel", "label": "Cancel the waiting refresh",
                                    "args": {"app": app}, "busy": False, "warning": ""}})
-    if big and (tight or after_slow) and big["rss_mb"] >= rcfg["min_gb"] * 1024 and big["key"] != crit_refresh \
+    if big and (tight or after_slow) and big["rss_mb"] >= refresh_min_mb(rcfg, big["key"], s.get("mem_total_mb") or 0) \
+            and big["key"] != crit_refresh \
             and not refresh_waiting(rstate.get(big["key"])):
         act = refresh_action(big)
         total = s.get("mem_total_mb") or 0
@@ -4136,9 +4161,11 @@ def build_state(cfg: dict, snap: dict, menu: dict) -> dict:
         "chrome_running": "Google Chrome" in running,
         "update_behind": (menu.get("update") or {}).get("behind") or 0,
         "update_remote": (menu.get("update") or {}).get("remote"),
+        "update_text": update_confirm_text(),
         "advanced": bool((cfg.get("menu") or {}).get("advanced")),
         "code": str(Path(__file__).resolve()),
         "menu_extra": menu_extra(cfg),
+        "refresh_why": dict(REFRESH_WHY),
         "settings": {"mode": cfg["mode"], "notify": bool(cfg.get("notify", True)),
                      "notify_level": cfg.get("notify_level", "important"),
                      "refresh": dict(rcfg.get("apps") or {}),
@@ -4154,6 +4181,7 @@ def menu_extra(cfg: dict) -> list:
     Terminal. The app draws whatever is here, so a new entry is a change to this list only.
     checked: a tick in front. confirm: asked before the click is sent."""
     mirror_on = bool((cfg.get("mirror") or {}).get("enabled"))
+    share_on = (cfg.get("beta") or {}).get("share") is True
     return [
         {"id": "update_check", "label": "Check for updates", "args": {}},
         {"id": "set", "label": "Keep a status page in Dropbox", "args": {"key": "mirror", "value": not mirror_on},
@@ -4163,7 +4191,11 @@ def menu_extra(cfg: dict) -> list:
                      "so a chat can ask it how this Mac is doing and have it refresh, trim or pause. Nothing else "
                      "in their settings is changed. Quit and reopen those apps afterwards.")},
         {"id": "doctor", "label": "Run a check-up", "args": {}},
-    ]
+    ] + ([
+        {"id": "feedback", "label": "Send feedback\u2026", "args": {}},
+        {"id": "set", "label": "Share an anonymous daily health summary", "args": {"key": "share", "value": not share_on},
+         "checked": share_on},
+    ] if beta_server(cfg) else [])
 
 
 def write_state(state: dict):
@@ -4237,6 +4269,7 @@ MENU_SETTINGS = {
     "trim_auto": {True: {"trim": {"auto": True}}, False: {"trim": {"auto": False}}},
     "menu_advanced": {True: {"menu": {"advanced": True}}, False: {"menu": {"advanced": False}}},
     "mirror": {True: {"mirror": {"enabled": True}}, False: {"mirror": {"enabled": False}}},
+    "share": {True: {"beta": {"share": True}}, False: {"beta": {"share": False}}},
     # Basic mode's one switch for refreshes: every listed app by itself when idle and the owner is
     # away, or every listed app asks first. An app set to "never" stays never.
     "refresh_auto": {True: {"refresh": {"apps": {"ChatGPT": "auto", "Claude": "auto"}}},
@@ -4302,7 +4335,10 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
             say("No Dropbox folder was found on this Mac, so there is nowhere to keep the status page.", ok=False)
             return False
         apply_config_change(changes, f"menu bar: {key}={value}")
-        if key == "mirror":
+        if key == "share":
+            say("Thank you: once a day Guardian sends an anonymous health summary. Turn it off here any time."
+                if value else "Guardian no longer sends a daily summary.")
+        elif key == "mirror":
             menu["mirrored"] = 0.0          # write it at the next look, not in an hour
             say("The status page is on: Dropbox > Guardian Status. It is rewritten every hour." if value else
                 "The status page is off. The last one stays in Dropbox until you delete it.")
@@ -4584,6 +4620,11 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
                               (rec.get("check") or {}).get("behind"), "checked": time.time(),
                               "remote": (rec.get("check") or {}).get("remote")}
         later(job, "Updating Guardian (a minute or two)...")
+    elif action == "feedback":
+        if not beta_server(cfg):
+            say("Feedback is not set up in this version of Guardian.", ok=False)
+            return False
+        later(lambda: say(*feedback_flow(cfg)), "Opening the feedback window...")
     elif action == "doctor":
         later(lambda: (_show_text("doctor-now.txt", _captured(lambda: doctor(cfg, Path(__file__))), "Check-up"),
                        say("Opened the check-up.")), "Running the check-up...")
@@ -5007,6 +5048,7 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
     quit_state = {}
     guard = None
     up_since = time.time()
+    beta_tried = 0.0
     cfg_mtime = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.exists() else None
     last_hygiene = None
     for e in reversed(read_events(48)):
@@ -5163,6 +5205,16 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                     if h["freed_mb"] >= 256:
                         notify("Guardian", f"Tidied up: freed {h['freed_mb'] / 1024:.1f}GB of caches and old logs.", cfg)
                 background.submit("hygiene", hygiene_job)
+            # Beta: the daily summary (only when the owner said yes), and asking once whether to share
+            if not simulate and not dry_run and not background.busy():
+                if beta_checkin_due(cfg, now.timestamp()) and now.timestamp() - beta_tried > 3600:
+                    beta_tried = now.timestamp()
+                    background.submit("beta-checkin", lambda cfg=cfg: beta_checkin(cfg))
+                elif not snap["quiet"] and beta_ask_due(cfg, now.timestamp(), up_since):
+                    present = MacAppOps().user_idle() if IS_MAC else None
+                    if present is not None and present < 120:
+                        cfg.setdefault("beta", {})["asked"] = now.timestamp()     # not again before the answer
+                        background.submit("beta-ask", lambda cfg=cfg: beta_ask(cfg))
             # Daily digest
             if now.hour == cfg["digest_hour"] and last_digest_day != now.date():
                 last_digest_day = now.date()
@@ -5700,6 +5752,8 @@ def release_check(timeout: int = 20, fetch=None) -> dict:
         else:
             data = fetch(url)
         tag = str(data.get("tag_name") or "")
+        out["dmg"] = next((a.get("browser_download_url") for a in data.get("assets") or []
+                           if a.get("name") == "Guardian.dmg"), None)
         out.update(fetched=True, remote=tag, url=data.get("html_url"),
                    behind=1 if version_tuple(tag) > version_tuple(VERSION) else 0)
     except Exception as e:
@@ -5796,10 +5850,14 @@ def update_apply(cfg: dict, script: Path, force: bool = False, tests: bool = Tru
         return rec
     if is_app_install():
         if chk["behind"]:
+            rec["app_update"] = up = app_update_in_place(chk) if IS_MAC else {"ok": False, "why": "not a Mac"}
+            if up["ok"]:
+                say(f"Guardian {chk['remote']} is installed and is starting; its helper updates itself in a moment.")
+                return rec
             if IS_MAC and chk.get("url"):
                 sh(["open", chk["url"]])
-            say(f"Guardian {chk['remote']} is out. Its download page is open: get Guardian.dmg, drag Guardian into "
-                "Applications (replace the old one) and open it. It updates its helper by itself.")
+            say(f"Guardian {chk['remote']} is out, but it could not be installed here ({up['why']}). Its download "
+                "page is open: get Guardian.dmg, drag Guardian into Applications (replace the old one) and open it.")
         else:
             say(f"guardian {VERSION} is the newest version.")
         return rec
@@ -5843,6 +5901,137 @@ def update_apply(cfg: dict, script: Path, force: bool = False, tests: bool = Tru
 # --------------------------------------------------------------------------
 # Setup from a downloaded app: no Terminal, no git
 # --------------------------------------------------------------------------
+
+def update_confirm_text() -> str:
+    if is_app_install():
+        return ("Guardian downloads the newest version, checks that Apple has approved it and that it is signed by "
+                "the same developer as this one, puts it in place of this app and restarts. It takes a minute and "
+                "nothing you are doing is interrupted.")
+    return ("Guardian fetches the newest version, runs its tests on this Mac, rebuilds this menu bar app and "
+            "restarts its helper. It takes a minute or two and nothing you are doing is interrupted.")
+
+
+def installed_app_path():
+    """Where the owner put Guardian.app: the login item written at setup points at it."""
+    try:
+        m = re.search(r"<string>(/[^<]+?\.app)/Contents/MacOS/Guardian</string>", MENU_PLIST.read_text())
+    except OSError:
+        m = None
+    if m:
+        return Path(m.group(1))
+    for p in (Path("/Applications/Guardian.app"), HOME / "Applications" / "Guardian.app"):
+        if p.is_dir():
+            return p
+    return None
+
+
+def _run(cmd: list, timeout: int = 300) -> tuple:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except Exception as e:
+        return 1, repr(e)
+
+
+def _download(url: str, dest: Path, timeout: int = 120):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": f"guardian/{VERSION}"})
+    with urllib.request.urlopen(req, timeout=timeout) as r, dest.open("wb") as f:
+        shutil.copyfileobj(r, f)
+
+
+def app_team(app: Path, run=_run) -> str:
+    """The Apple developer team that signed an app ('' when it is not signed by one)."""
+    rc, out = run(["codesign", "-dv", "--verbose=2", str(app)])
+    m = re.search(r"^TeamIdentifier=([A-Z0-9]{10})$", out, re.M)
+    return m.group(1) if rc == 0 and m else ""
+
+
+def app_update_in_place(chk: dict, app: Path = None, run=_run, download=_download, relaunch=True) -> dict:
+    """One click from "a new version is out" to running it, for a downloaded Guardian.app:
+    download the release's disk image, check the app inside (Apple's notarization, the same
+    developer team as the app it replaces, a newer version), swap it in, restart it. The new
+    app then updates its helper by itself. Any doubt leaves the old app as it was."""
+    rec = {"ok": False, "why": ""}
+    app = app or installed_app_path()
+    if app is None or not app.is_dir():
+        rec["why"] = "Guardian.app was not found"
+        return rec
+    if not (os.access(app.parent, os.W_OK) and os.access(app, os.W_OK)):
+        rec["why"] = f"this account may not change {app.parent}"
+        return rec
+    if not chk.get("dmg"):
+        rec["why"] = "the release has no Guardian.dmg"
+        return rec
+    work = APP_SUPPORT / "update"
+    shutil.rmtree(work, ignore_errors=True)
+    mnt = work / "mnt"
+    mnt.mkdir(parents=True)
+    dmg = work / "Guardian.dmg"
+    try:
+        download(chk["dmg"], dmg)
+    except Exception as e:
+        rec["why"] = f"the download failed ({type(e).__name__})"
+        return rec
+    rc, out = run(["hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", str(mnt), str(dmg)])
+    if rc != 0:
+        rec["why"] = "the disk image would not open"
+        return rec
+    staged = app.parent / ".Guardian-update.app"
+    try:
+        new = mnt / "Guardian.app"
+        if not new.is_dir():
+            rec["why"] = "there is no Guardian.app in the disk image"
+            return rec
+        if run(["codesign", "--verify", "--deep", "--strict", str(new)])[0] != 0:
+            rec["why"] = "the new app's signature does not check out"
+            return rec
+        rc, out = run(["spctl", "-a", "-t", "exec", "-vv", str(new)])
+        if rc != 0 or "Notarized Developer ID" not in out:
+            rec["why"] = "Apple has not approved the new app"
+            return rec
+        new_team, old_team = app_team(new, run), app_team(app, run)
+        if not new_team or (old_team and new_team != old_team):
+            rec["why"] = "the new app is not from the same developer"
+            return rec
+        try:
+            import plistlib
+            new_version = plistlib.loads((new / "Contents" / "Info.plist").read_bytes()).get("CFBundleShortVersionString", "")
+        except Exception:
+            new_version = ""
+        if version_tuple(new_version) <= version_tuple(VERSION):
+            rec["why"] = f"the disk image holds {new_version or 'no'} version, not a newer one"
+            return rec
+        shutil.rmtree(staged, ignore_errors=True)
+        if run(["ditto", str(new), str(staged)])[0] != 0:
+            rec["why"] = "the new app could not be copied"
+            shutil.rmtree(staged, ignore_errors=True)
+            return rec
+    finally:
+        run(["hdiutil", "detach", "-quiet", str(mnt)])
+    old = app.parent / ".Guardian-old.app"
+    shutil.rmtree(old, ignore_errors=True)
+    try:
+        os.replace(app, old)
+        try:
+            os.replace(staged, app)
+        except OSError:
+            os.replace(old, app)          # put the old one back: never leave no Guardian at all
+            raise
+    except OSError as e:
+        shutil.rmtree(staged, ignore_errors=True)
+        rec["why"] = f"the app could not be replaced ({e.strerror or type(e).__name__})"
+        return rec
+    shutil.rmtree(old, ignore_errors=True)
+    shutil.rmtree(work, ignore_errors=True)
+    rec.update(ok=True, version=new_version)
+    log_event("update", app_update=True, version=new_version, app=str(app))
+    if relaunch:
+        run(["killall", "Guardian"], timeout=20)
+        time.sleep(2)
+        run(["open", str(app)], timeout=30)
+    return rec
+
 
 def setup_from_app(resources: Path, app: Path, autopilot: str = "keep", say=print, launchd=None) -> dict:
     """What Guardian.app runs on its first launch (and after it has been replaced by a newer
@@ -5892,6 +6081,199 @@ def setup_from_app(resources: Path, app: Path, autopilot: str = "keep", say=prin
     rec["ok"] = True
     log_event("setup", version=VERSION, app=str(app), autopilot=autopilot)
     return rec
+
+
+# --------------------------------------------------------------------------
+# Beta: feedback and an opt-in daily health summary, sent to Guardian's own server
+# --------------------------------------------------------------------------
+# Asked on 9 Dec: beta users' Macs must be able to tell us how Guardian does on them. Everything
+# that leaves the Mac is built by health_payload() and shown to the owner before feedback is
+# sent; docs/PRIVACY.md lists it. No file names, no document or conversation text, no account.
+
+def beta_server(cfg: dict) -> str:
+    return str((cfg.get("beta") or {}).get("server") or "").rstrip("/")
+
+
+def install_id() -> str:
+    """A random id made once on this Mac, so a day's summary can be told from another Mac's.
+    It is not derived from anything about the Mac or its owner."""
+    path = CONFIG_DIR / "install-id"
+    try:
+        v = path.read_text().strip()
+        if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", v):
+            return v
+    except OSError:
+        pass
+    import uuid
+    v = str(uuid.uuid4())
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    path.write_text(v + "\n")
+    return v
+
+
+def redact(text) -> str:
+    """Strip what could name a person from a line that leaves the Mac: the home folder (it holds
+    the account name), any /Users/<name>, and email addresses."""
+    t = str(text if text is not None else "")
+    t = t.replace(str(HOME), "~")
+    t = re.sub(r"/Users/[^/\s'\"]+", "~", t)
+    t = re.sub(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", "[email]", t)
+    return t
+
+
+def health_payload(cfg: dict, now: datetime = None) -> dict:
+    """The anonymous summary of how this Mac and Guardian did: yesterday's numbers (today's when
+    there is no yesterday yet), the biggest apps by name and size, Guardian's settings, and the
+    kind of each recent error with paths removed."""
+    import platform
+    now = now or datetime.now()
+    try:
+        st = json.loads(state_path().read_text())
+    except (OSError, ValueError):
+        st = {}
+    rows = daily_table(2, now)
+    day = rows[0] if rows and rows[0]["samples"] else (rows[-1] if rows else {})
+    errs = [e for e in read_events(24) if e.get("kind") == "error"][-5:]
+    summary = summarize(24)
+    rcfg = cfg.get("refresh") or {}
+    return {
+        "install": install_id(), "version": VERSION, "kind": "app" if is_app_install() else "source",
+        "macos": platform.mac_ver()[0] if IS_MAC else platform.system(), "model": sysctl("hw.model") if IS_MAC else "",
+        "arch": platform.machine(), "ram_gb": round((st.get("mem_total_mb") or 0) / 1024) or None,
+        "mode": cfg.get("mode"), "autopilot": bool(cfg.get("autopilot")),
+        "refresh": dict(rcfg.get("apps") or {}), "refresh_why": {a: redact(w) for a, w in (st.get("refresh_why") or {}).items()},
+        "day": day, "disk_free_gb": st.get("disk_free_gb"), "disk_floor_gb": st.get("disk_floor_gb"),
+        "swap_gb": round((st.get("swap_used_mb") or 0) / 1024, 1),
+        "top": [[t.get("key"), t.get("gb")] for t in (st.get("top") or [])[:5]],
+        "offenders": [[k, n] for k, n in summary.get("offenders", [])[:5]],
+        "issues": [redact(i.get("title")) for i in (st.get("issues") or [])][:6],
+        "errors": [{"job": redact(e.get("job") or ""), "error": redact(e.get("error"))[:160]} for e in errs],
+    }
+
+
+def beta_post(cfg: dict, path: str, payload: dict, timeout: int = 20, urlopen=None) -> tuple:
+    """(ok, message). One HTTPS request to Guardian's beta server; nothing else is contacted."""
+    server = beta_server(cfg)
+    if not server:
+        return False, "no beta server is set"
+    import urllib.request
+    req = urllib.request.Request(server + path, data=json.dumps(payload).encode(), method="POST",
+                                 headers={"content-type": "application/json", "user-agent": f"guardian/{VERSION}"})
+    try:
+        with (urlopen or urllib.request.urlopen)(req, timeout=timeout) as r:
+            body = json.loads(r.read().decode() or "{}")
+        return bool(body.get("ok")), str(body.get("error") or "sent")
+    except Exception as e:
+        code = getattr(e, "code", None)
+        return False, f"the server said {code}" if code else f"could not reach the server ({type(e).__name__})"
+
+
+def beta_state_path() -> Path:
+    return LOG_DIR / "beta.json"
+
+
+def beta_checkin_due(cfg: dict, now: float) -> bool:
+    b = cfg.get("beta") or {}
+    if b.get("share") is not True or not beta_server(cfg):
+        return False
+    try:
+        last = float(json.loads(beta_state_path().read_text()).get("last_ok", 0))
+    except (OSError, ValueError):
+        last = 0.0
+    return now - last >= float(b.get("checkin_hours", 20)) * 3600
+
+
+def beta_checkin(cfg: dict, urlopen=None) -> bool:
+    ok, msg = beta_post(cfg, "/v1/checkin", health_payload(cfg), urlopen=urlopen)
+    try:
+        prev = json.loads(beta_state_path().read_text())
+    except (OSError, ValueError):
+        prev = {}
+    prev["last_try"] = time.time()
+    if ok:
+        prev["last_ok"] = time.time()
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    beta_state_path().write_text(json.dumps(prev))
+    log_event("beta", phase="checkin", ok=ok, result=msg)
+    return ok
+
+
+def beta_ask_due(cfg: dict, now: float, up_since: float) -> bool:
+    """Ask once whether to share, after the helper has run an hour; "not now" asks again in a week."""
+    b = cfg.get("beta") or {}
+    return (b.get("share") is None and bool(beta_server(cfg)) and now - up_since >= 3600
+            and now - float(b.get("asked") or 0) >= 7 * 86400)
+
+
+SHARE_TEXT = ("Help make Guardian better? Once a day it can send an anonymous summary to its maker: how tight "
+              "memory was, what Guardian did, disk space, your Mac model and macOS, the biggest apps by name and "
+              "size, and the kind of any error. Never file names, documents or conversations, and nothing that "
+              "says who you are. You can turn it off any time under This Mac's Guardian.")
+
+
+def beta_ask(cfg: dict, ask=None) -> str:
+    answer = (ask or ask_dialog)(SHARE_TEXT, ["Not now", "No thanks", "Share"], "Share", timeout=600)
+    if answer == "Share":
+        apply_config_change({"beta": {"share": True, "asked": time.time()}}, "beta: owner chose to share")
+    elif answer == "No thanks":
+        apply_config_change({"beta": {"share": False, "asked": time.time()}}, "beta: owner chose not to share")
+    else:
+        apply_config_change({"beta": {"asked": time.time()}}, "beta: asked, no answer yet")
+    log_event("beta", phase="asked", answer=answer or "none")
+    return answer
+
+
+def parse_text_dialog(out: str):
+    """(button, text) from osascript's 'button returned:Send, text returned:it was slow, gave up:false'.
+    The text can hold commas, so it runs to the last ', gave up:'."""
+    if "gave up:true" in out:
+        return "", ""
+    b = re.search(r"button returned:([^,\n]*)", out)
+    t = re.search(r"text returned:(.*), gave up:", out, re.S) or re.search(r"text returned:(.*)$", out, re.S)
+    return (b.group(1).strip() if b else ""), (t.group(1).strip() if t else "")
+
+
+def ask_text(text: str, buttons: list, default: str, answer: str = "", timeout: int = 900):
+    esc = lambda v: v.replace("\\", "/").replace('"', "'")
+    script = (f'display dialog "{esc(text)}" default answer "{esc(answer)}" with title "Guardian" buttons {{'
+              + ", ".join(f'"{esc(b)}"' for b in buttons) + f'}} default button "{esc(default)}" giving up after {int(timeout)}')
+    try:
+        r = subprocess.run(["osascript", "-e", "tell me to activate", "-e", script], capture_output=True, text=True,
+                           timeout=timeout + 15)
+    except Exception as e:
+        log_event("error", error=repr(e), job="dialog")
+        return "", ""
+    return parse_text_dialog(r.stdout)
+
+
+def feedback_flow(cfg: dict, ask=None, ask_txt=None, show=None, post=None) -> tuple:
+    """The "Send feedback..." window: the note, an optional reply address, then a last look at
+    what will be sent. Returns (message for the menu, ok)."""
+    ask, ask_txt = ask or ask_dialog, ask_txt or ask_text
+    show = show or (lambda text: _show_text("feedback-preview.json", text, "What Guardian would send"))
+    post = post or (lambda payload: beta_post(cfg, "/v1/feedback", payload))
+    button, note = ask_txt("What should Guardian's maker know? Something it got wrong, something you wish it did, "
+                           "or how your Mac has been.", ["Cancel", "Next"], "Next")
+    if button != "Next" or not note.strip():
+        return "Feedback not sent.", True
+    button, contact = ask_txt("Your email address, if you would like a reply. Leave it empty to stay anonymous.",
+                              ["Cancel", "Next"], "Next")
+    if button != "Next":
+        return "Feedback not sent.", True
+    payload = {"install": install_id(), "version": VERSION, "note": note.strip()[:4000],
+               "contact": contact.strip()[:200] or None, "health": health_payload(cfg)}
+    while True:
+        answer = ask("Guardian will send your note with this Mac's health summary: memory and disk numbers, what "
+                     "Guardian did, the biggest apps by name and size, your Mac model and macOS. No file names, "
+                     "documents or conversations.", ["Show what is sent", "Cancel", "Send"], "Send", timeout=900)
+        if answer == "Show what is sent":
+            show(json.dumps(payload, indent=2))
+            continue
+        if answer != "Send":
+            return "Feedback not sent.", True
+        ok, msg = post(payload)
+        log_event("beta", phase="feedback", ok=ok, result=msg)
+        return ("Thank you: your feedback was sent." if ok else f"Feedback could not be sent: {msg}. Try again later."), ok
 
 
 # --------------------------------------------------------------------------
@@ -5984,6 +6366,9 @@ def mirror_text(cfg: dict, doctor_text: str = "") -> str:
                   + (f"last asked {st.get('chrome_link_age')}s before" if st.get("chrome_link_age") is not None
                      else "has not asked since the helper started"),
                   f"- Update: {st.get('update_behind') or 0} published change(s) not installed"]
+        why = st.get("refresh_why") or {}
+        if why:
+            lines.append("- Refresh, last word: " + "; ".join(f"{a} {w}" for a, w in sorted(why.items())))
     else:
         lines.append("- No state file: the helper has not written one.")
     last_start = next((e for e in reversed(read_events(24 * 30)) if e.get("kind") == "start"), None)
