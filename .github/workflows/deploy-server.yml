@@ -41,6 +41,19 @@ jobs:
         run: |
           [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || unset CLOUDFLARE_ACCOUNT_ID
           npx --yes wrangler@3.99.0 deploy
+      - name: Check the live server
+        if: env.CLOUDFLARE_API_TOKEN != ''
+        env:
+          URL: https://guardian-beta.lucky-river-e241.workers.dev
+        run: |
+          sleep 5
+          code() { curl -s -o /dev/null -w '%{http_code}' --retry 3 --retry-all-errors "$@"; }
+          fail=0
+          check() { got=$(code "${@:3}"); echo "$1: $got (want $2)"; [ "$got" = "$2" ] || fail=1; }
+          check "health" 200 "$URL/health"
+          check "dashboard without password" 401 "$URL/admin"
+          check "empty check-in" 400 -X POST -H 'content-type: application/json' -d '{}' "$URL/v1/checkin"
+          exit $fail
       - name: No Cloudflare token yet
         if: env.CLOUDFLARE_API_TOKEN == ''
         run: |

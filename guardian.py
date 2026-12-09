@@ -68,7 +68,7 @@ APPS_LINK = Path("/Applications/Guardian.app")
 APP_SUPPORT = HOME / "Library" / "Application Support" / "Guardian"
 CODE_DIR = APP_SUPPORT / "code"
 GITHUB_REPO = "jpenzell/laptop-guardian"
-BETA_SERVER = ""
+BETA_SERVER = "https://guardian-beta.lucky-river-e241.workers.dev"
 HELPER_FILES = ("guardian.py", "scratch.py", "archive.py", "guardian_mcp.py", "LICENSE")
 
 

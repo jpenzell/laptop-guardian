@@ -3797,7 +3797,9 @@ class NoTerminalTests(unittest.TestCase):
 
     def test_the_list_the_app_draws(self):
         extra = g.menu_extra(self.cfg)
-        self.assertEqual([e["id"] for e in extra], ["update_check", "set", "mcp_install", "doctor"])
+        self.assertEqual([e["id"] for e in extra],
+                         ["update_check", "set", "mcp_install", "doctor", "feedback", "set"])
+        self.assertEqual(extra[5]["args"]["key"], "share")
         mirror = extra[1]
         self.assertEqual((mirror["args"], mirror["checked"]), ({"key": "mirror", "value": True}, False))
         on = g.menu_extra(dict(self.cfg, mirror={"enabled": True}))[1]
@@ -3934,6 +3936,13 @@ class AppInstallTests(unittest.TestCase):
             raise e
         none = g.release_check(fetch=no_release_yet)
         self.assertEqual((none["behind"], none["error"]), (0, None), "no release published yet is not an error")
+
+
+class BetaServerAddressTests(unittest.TestCase):
+    def test_the_release_points_at_the_live_server(self):
+        self.assertTrue(g.BETA_SERVER.startswith("https://"))
+        self.assertFalse(g.BETA_SERVER.endswith("/"))
+        self.assertEqual(g.beta_server(g.load_config(g.Path("/nonexistent"))), g.BETA_SERVER)
 
 
 class BetaTests(unittest.TestCase):

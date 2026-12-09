@@ -25,12 +25,12 @@ Settings > Secrets and variables > Actions > New repository secret):
   add `CLOUDFLARE_ACCOUNT_ID`, from Workers & Pages, right-hand column.)
 
 Then run Actions > **Beta server** > Run workflow (or push a change to `server/`). The log ends
-with the Worker's address, `https://guardian-beta.<your-subdomain>.workers.dev`. That address
-goes in `BETA_SERVER` in `guardian.py`; the next release carries it to every Mac.
+with the Worker's address, `https://guardian-beta.lucky-river-e241.workers.dev`. That address
+is in `BETA_SERVER` in `guardian.py`; a release carries it to every Mac.
 
 ## Reading what came in
 
-Open `https://guardian-beta.<your-subdomain>.workers.dev/admin`. The browser asks for a user
+Open `https://guardian-beta.lucky-river-e241.workers.dev/admin`. The browser asks for a user
 name (anything) and the password. The page lists feedback newest first, then each Mac's latest
 day: how tight memory was, slow spells, what Guardian did, errors, disk space and the biggest
 apps. Click a Mac for its history and the exact summary it sent.
