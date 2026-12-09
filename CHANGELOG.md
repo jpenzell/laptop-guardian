@@ -12,6 +12,10 @@ are still on record.
   "every other app's data" (Other Application Support, App containers) now record their biggest
   folders with each snapshot; the report and the fast-drop notification say which folder grew,
   or, on the first snapshot after this update, which are biggest now.
+- `menubar/signing-setup.sh`: a guided, one-time signing setup for the owner. It makes the
+  certificate request, checks the downloaded Developer ID certificate against it, bundles the
+  signing file, and puts each of the five GitHub secrets on the clipboard in turn; it uses nothing
+  in the keychain and deletes its working folder. Tested on each build machine end to end.
 - The status page no longer prints "last asked Nones before" when the Chrome extension has not
   checked in since the helper started.
 

@@ -19,7 +19,26 @@ certificate lives on your own Mac's disk beyond the day you create it.
    Security > App-Specific Passwords > "+", name it "Guardian notary". Keep the password it
    shows (xxxx-xxxx-xxxx-xxxx).
 
-## Part 2: the certificate (five minutes on a Mac; an assistant session on that Mac can do it)
+## Parts 2 and 3, the guided way (about ten minutes, on your Mac)
+
+In Terminal:
+
+```
+cd ~/laptop-guardian && python3 guardian.py update && bash menubar/signing-setup.sh
+```
+
+It asks for your Apple ID email and your name, makes the certificate request and opens Apple's
+certificate page (choose **Developer ID Application**, upload the file Finder is showing, click
+Download). It checks that what you downloaded is the right kind of certificate and was made from
+this Mac's request, opens Apple's account page for the app-specific password (Part 1, step 3; you
+paste it into Terminal, where it does not show), then opens GitHub's New secret page and puts each
+of the five names and values on your clipboard in turn. Nothing goes into your keychain, and its
+working folder is deleted at the end. If it stops halfway, run it again: it picks up where it left
+off. The Team ID is read from the certificate, so Part 1, step 2 is not needed this way.
+
+The same steps by hand follow, for reference.
+
+## Part 2 by hand: the certificate (five minutes on a Mac)
 
 1. Open **Keychain Access** > menu Keychain Access > Certificate Assistant > **Request a
    Certificate From a Certificate Authority**. Your email, your name, "Saved to disk". This makes
@@ -30,7 +49,7 @@ certificate lives on your own Mac's disk beyond the day you create it.
 3. In Keychain Access, right-click that certificate > **Export** > format `.p12` > give it a
    password you make up now. This file plus its password is the signing identity.
 
-## Part 3: hand the five values to GitHub
+## Part 3 by hand: hand the five values to GitHub
 
 On github.com open the repository > **Settings > Secrets and variables > Actions > New
 repository secret**, five times:

@@ -94,6 +94,37 @@ jobs:
           open -n -g /Applications/Guardian.app; sleep 8
           test "$(pgrep -f 'Guardian.app/Contents/MacOS/Guardian' | wc -l | tr -d ' ')" = "1"
           /Applications/Guardian.app/Contents/MacOS/Guardian --menu | grep -c "This Mac's Guardian"
+      - name: Signing setup script makes a signing file this Mac's keychain accepts
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP/signing-test"; rm -rf "$T"; mkdir -p "$T/bin" "$T/dl"
+          export GUARDIAN_SIGNING_DIR="$T/work" GUARDIAN_DOWNLOADS="$T/dl" CLIP="$T/clipboard.txt"
+          # stand-ins for the browser and the clipboard
+          printf '#!/bin/bash\nexit 0\n' > "$T/bin/open"
+          printf '#!/bin/bash\ncat >> "$CLIP"; echo >> "$CLIP"\n' > "$T/bin/pbcopy"
+          chmod +x "$T/bin/open" "$T/bin/pbcopy"
+          # a request made on an "earlier run", and a certificate in its place from Apple
+          mkdir -p "$GUARDIAN_SIGNING_DIR"
+          /usr/bin/openssl genrsa -out "$GUARDIAN_SIGNING_DIR/key.pem" 2048
+          sleep 2
+          /usr/bin/openssl req -x509 -new -key "$GUARDIAN_SIGNING_DIR/key.pem" -days 2 -outform DER \
+            -subj "/CN=Developer ID Application: Test Person (TEAM123456)/OU=TEAM123456/O=Test Person/C=US" \
+            -out "$T/dl/developerID_application.cer"
+          # answers: email, app-specific password, then Return for each of the ten clipboard steps
+          { echo "test@example.com"; echo "abcd-efgh-ijkl-mnop"; for i in $(seq 10); do echo; done; } \
+            | PATH="$T/bin:$PATH" bash menubar/signing-setup.sh
+          test ! -e "$GUARDIAN_SIGNING_DIR"
+          after() { awk -v n="$1" 'f { print; exit } $0 == n { f = 1 }' "$CLIP"; }
+          test "$(after NOTARY_TEAM_ID)" = "TEAM123456"
+          test "$(after NOTARY_APPLE_ID)" = "test@example.com"
+          test "$(after NOTARY_PASSWORD)" = "abcd-efgh-ijkl-mnop"
+          # the release run's own import, on this Mac
+          after DEVELOPER_ID_P12 | base64 --decode > "$T/cert.p12"
+          KC="$T/test.keychain-db"
+          security create-keychain -p test "$KC"
+          security import "$T/cert.p12" -k "$KC" -P "$(after DEVELOPER_ID_P12_PASSWORD)" -T /usr/bin/codesign
+          security find-identity "$KC" | grep "Developer ID Application: Test Person (TEAM123456)"
+          security delete-keychain "$KC"
       - uses: actions/upload-artifact@v4
         if: matrix.os == 'macos-15'
         with:
