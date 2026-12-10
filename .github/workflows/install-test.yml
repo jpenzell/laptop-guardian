@@ -170,3 +170,34 @@ jobs:
           [ -d "$prev" ] && echo "previous version kept for going back: $(defaults read "$prev/Contents/Info" CFBundleShortVersionString)" \
             || echo "no previous version kept (an updater from before 1.4.1 deletes it)"
           [ "$v" = "$want" ] && [ "$c" = "$want" ]
+
+  extension:
+    name: Add the Chrome extension (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the helper from this commit
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 guardian.py install
+          for i in $(seq 1 45); do [ -f ~/Library/Logs/guardian/state.json ] && break; sleep 2; done
+          ls -d "/Applications/Google Chrome.app"
+      - name: Click "Add the Chrome extension"
+        run: |
+          set -uo pipefail
+          d=~/.config/guardian/requests; mkdir -p "$d"
+          n="$(date +%s)000-chrome_ext_add.json"
+          printf '{"action":"chrome_ext_add","ts":%s}' "$(date +%s)" > "$d/.$n.tmp" && mv "$d/.$n.tmp" "$d/$n"
+          sleep 20
+          echo "--- clipboard: $(pbpaste)"
+          echo "--- expected:  $PWD/chrome-extension"
+          grep -h 'chrome_ext_add' ~/Library/Logs/guardian/events.jsonl | tail -3
+          osascript -e 'tell application "Google Chrome" to get URL of active tab of front window' 2>&1 || true
+          screencapture -x "$RUNNER_TEMP/extension.png"
+          [ "$(pbpaste)" = "$PWD/chrome-extension" ]
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: extension-screenshot
+          path: ${{ runner.temp }}/extension.png

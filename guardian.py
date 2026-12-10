@@ -4601,10 +4601,13 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
             cmd, input=inp, capture_output=True, text=True, timeout=20).returncode == 0)
         run(["pbcopy"], str(folder))                  # for Load unpacked: Command-Shift-G, Command-V
         run(["open", "-R", str(folder)])              # Finder, with the folder selected (it can be dragged)
-        script = ('tell application "Google Chrome"\nactivate\nif (count of windows) = 0 then make new window\n'
-                  'tell front window to make new tab with properties {URL:"chrome://extensions"}\nend tell')
-        opened = (menu.get("osascript") or (lambda s: subprocess.run(
-            ["osascript", "-e", s], capture_output=True, text=True, timeout=20).returncode == 0))(script)
+        # Handing Chrome the address needs no permission; scripting Chrome makes macOS ask first.
+        opened = run(["open", "-a", "Google Chrome", "chrome://extensions"])
+        if not opened:
+            script = ('tell application "Google Chrome"\nactivate\nif (count of windows) = 0 then make new window\n'
+                      'tell front window to make new tab with properties {URL:"chrome://extensions"}\nend tell')
+            opened = (menu.get("osascript") or (lambda s: subprocess.run(
+                ["osascript", "-e", s], capture_output=True, text=True, timeout=20).returncode == 0))(script)
         steps = EXTENSION_STEPS if opened else EXTENSION_STEPS.replace(
             "which just opened", "(type chrome://extensions into Chrome's address bar)")
         log_event("menu_chrome_ext_add", opened=bool(opened))

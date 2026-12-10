@@ -3686,8 +3686,14 @@ class ClicksActTests(unittest.TestCase):
             folder = str(g.Path(g.__file__).resolve().parent / "chrome-extension")
             self.assertEqual(ran[0], (["pbcopy"], folder), "the folder's location is on the clipboard")
             self.assertEqual(ran[1], (["open", "-R", folder], None), "Finder shows the folder")
+            self.assertEqual(ran[2], (["open", "-a", "Google Chrome", "chrome://extensions"], None),
+                             "Chrome is handed the address: no permission prompt")
+            self.assertEqual(scripts, [], "AppleScript only if that failed")
+            self.menu["run"] = lambda cmd, inp=None: cmd[:2] != ["open", "-a"]
+            self.click("chrome_ext_add")
             self.assertIn('{URL:"chrome://extensions"}', scripts[0])
             self.assertIn("Developer mode", steps[0])
+            self.assertIn("which just opened", steps[0])
             self.assertIn("Load unpacked", steps[0])
             self.assertIsNone(self.menu["background"].thread, "the steps window does not hold up other jobs")
         finally:
