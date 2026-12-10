@@ -146,6 +146,16 @@ jobs:
               sleep 4
             done
             echo "attempt $attempt: not updated yet"
+            if [ "$attempt" = 1 ] && grep -q "could not reach GitHub" ~/Library/Logs/guardian/events.jsonl; then
+              # GitHub's own Macs share addresses that use up the API's 60 requests an hour. Hand the
+              # installed version's updater the release found here, and let it do the rest itself.
+              echo "GitHub refused this Mac's address; running the installed updater with the release found here"
+              tag=$(gh api repos/${{ github.repository }}/releases/latest --jq .tag_name)
+              dmg=$(gh api repos/${{ github.repository }}/releases/latest --jq '.assets[] | select(.name=="Guardian.dmg") | .browser_download_url')
+              cd ~/"Library/Application Support/Guardian/code"
+              /usr/bin/python3 -c "import guardian as g, json; print(json.dumps(g.app_update_in_place({'behind': 1, 'remote': '$tag', 'dmg': '$dmg', 'url': 'https://github.com/${{ github.repository }}/releases/latest'}), default=str))"
+              cd - >/dev/null
+            fi
           done
           echo "app now: $v  helper code now: $c  (wanted $want)"
           echo "--- requests waiting:"; ls -la "$d" || true
