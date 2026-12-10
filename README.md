@@ -22,7 +22,12 @@ It does three things the usual "memory cleaner" apps don't:
    applied. After a bad day (three pressure episodes) it does this on its own and leaves a
    diagnosis file for you.
 
-**Status:** 1.0. Running on two Macs since 2026-11-10 (an 8 GB Apple silicon Air on
+**Testing it?** Start with [docs/TESTERS.md](docs/TESTERS.md): installing, what it does to
+your Mac, how to pause or remove it, and how to send feedback. The rest of this page is for
+people who want the details.
+
+**Status:** 1.4, in a small beta. A signed, notarized download is on the
+[release page](https://github.com/jpenzell/laptop-guardian/releases/latest). Running on two Macs since 2026-11-10 (an 8 GB Apple silicon Air on
 macOS 27) and 2026-11-23 (an 8 GB Intel Mac on macOS 12.7). What the real Macs taught, and
 every change since, is in [CHANGELOG.md](CHANGELOG.md).
 
@@ -868,6 +873,14 @@ Chrome tab census.
   and the grant covers any background job run by that Python, not Guardian alone.
 
 ## Uninstall
+
+**Downloaded app:** in the shield's menu, *This Mac's Guardian → Uninstall Guardian…* removes
+both login items, `~/Library/Application Support/Guardian`, `~/.config/guardian`,
+`~/Library/Logs/guardian` and any Claude or ChatGPT connection it added, and moves the app to
+the Trash. The list of folders it moved to a drive is kept in Documents first.
+*Turn Guardian off…* stops it and keeps the settings; opening the app turns it back on.
+
+**From source:**
 
 ```bash
 python3 guardian.py uninstall      # removes the launchd agent; logs and config stay

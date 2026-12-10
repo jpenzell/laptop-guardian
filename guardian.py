@@ -2404,9 +2404,12 @@ def free_space_dialog(cands: list, free_gb, floor_gb, volume) -> dict:
         # Never the Return key: the dialog can open while someone is typing elsewhere.
         buttons.append({"label": f"Move it to {where}", "do": "send", "action": "free_space_move",
                         "working": "Copying to the drive and checking the copy (this can take a while)..."})
-        if len(folders) > 1:
-            total = sum(c["mb"] for c in folders) / 1024
-            buttons.append({"label": f"Move all {len(folders)} folders ({total:.1f} GB)", "do": "send",
+        # "Move all" only takes folders shown to be unused for a while: a big folder in Documents may
+        # be one somebody worked in an hour ago, so it moves only when picked on its own.
+        idle = [c for c in folders if c.get("days", 0) > 0]
+        if len(idle) > 1:
+            total = sum(c["mb"] for c in idle) / 1024
+            buttons.append({"label": f"Move all {len(idle)} unused folders ({total:.1f} GB)", "do": "send",
                             "action": "free_space_move", "args": {"all": True},
                             "working": "Copying each folder to the drive and checking it..."})
     return {"heading": "Free up disk space", "intro": intro,
@@ -2445,7 +2448,8 @@ def free_space_move(cfg: dict, menu: dict, picked: str, everything: bool = False
     the archive feature uses. Files are never moved from here."""
     fs = menu.get("free_space") or {}
     cands = fs.get("cands") or []
-    chosen = [c for c in cands if c["kind"] == "folder" and (everything or c["id"] == picked)]
+    chosen = [c for c in cands if c["kind"] == "folder"
+              and ((everything and c.get("days", 0) > 0) or c["id"] == picked)]
     volume = fs.get("volume")
     if not chosen or not volume:
         return {"text": "Open \"Free up disk space\" again and pick a folder." if not chosen else
@@ -3866,7 +3870,9 @@ def start_status_server(port: int):
 
 
 def menu_installed() -> bool:
-    return MENU_APP.exists()
+    """A source install builds the app into ~/Applications; a download lives wherever the owner put it
+    (usually /Applications): its login item says where."""
+    return MENU_APP.exists() or installed_app_path() is not None
 
 
 def state_path() -> Path:
@@ -4083,7 +4089,9 @@ def build_issues(cfg: dict, snap: dict, menu: dict) -> list:
                     "action": {"id": "free_space", "label": "Free up disk space", "args": {}}})
     access = menu.get("access") or {}
     if access.get("blocked"):
-        out.append({"id": "access", "severity": "warn",
+        # A tip, not a warning, for a downloaded copy: Guardian works without it, and granting it gives
+        # Apple's shared Python the same access.
+        out.append({"id": "access", "severity": "info" if is_app_install() else "warn",
                     "title": "Guardian is not allowed to read " + ", ".join(access["blocked"]),
                     "detail": "It measures them as unknown and cannot offer to move old work folders.",
                     "action": {"id": "access_help", "label": "Fix it: open the settings page", "args": {}}})
@@ -4166,6 +4174,7 @@ def build_state(cfg: dict, snap: dict, menu: dict) -> dict:
         "updating": updating,
         "update_remote": (menu.get("update") or {}).get("remote"),
         "update_text": update_confirm_text(),
+        "install_short": install_id()[:8] if beta_server(cfg) else "",
         "advanced": bool((cfg.get("menu") or {}).get("advanced")),
         "code": str(Path(__file__).resolve()),
         "menu_extra": menu_extra(cfg),
@@ -5204,7 +5213,9 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
             if engine.episodes_today >= cfg["ai"]["auto_after_episodes"] and \
                     ai["runs"] < cfg["ai"]["max_runs_per_day"] and engine.episode is None and \
                     time.time() >= ai["retry_after"] and not background.busy() and \
-                    not diagnosis_writer_missing(cfg, ai, today):
+                    not is_app_install() and not diagnosis_writer_missing(cfg, ai, today):
+                # Not for downloaded copies: handing the diary to someone's AI account unasked is not
+                # what a tester agreed to. "Ask the AI what is slowing this Mac" stays in the menu.
                 def ask_job(cfg=cfg, episodes=engine.episodes_today, today=today):
                     outcome = {}
                     ask(cfg, hours=24, quiet=True, outcome=outcome)
@@ -5695,7 +5706,7 @@ def chrome_tabs(close_duplicates: bool = False, json_out: bool = False):
     seen = {}
     dups = []
     for t in tabs:
-        u = t["url"].split("#")[0]
+        u = t["url"]        # the part after # matters: Gmail's inbox and a draft differ only there
         if u in seen and not u.startswith(("chrome://", "about:")):
             dups.append(t)
         else:
@@ -6317,7 +6328,7 @@ def feedback_flow(cfg: dict, ask=None, ask_txt=None, show=None, post=None) -> tu
             return "Feedback not sent.", True
         ok, msg = post(payload)
         log_event("beta", phase="feedback", ok=ok, result=msg)
-        return ("Thank you: your feedback was sent." if ok else f"Feedback could not be sent: {msg}. Try again later."), ok
+        return (f"Thank you: your feedback was sent (from Mac {install_id()[:8]})." if ok else f"Feedback could not be sent: {msg}. Try again later."), ok
 
 
 # --------------------------------------------------------------------------

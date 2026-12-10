@@ -3514,8 +3514,13 @@ class FreeSpaceTests(unittest.TestCase):
                  {"id": "big:c", "kind": "folder", "mb": 1200, "label": "c", "path": "/x/c", "root": "/x", "name": "c", "days": 0}]
         spec = g.free_space_dialog(cands, 18.2, 20, {"name": "My Passport", "path": "/Volumes/My Passport", "free_mb": 900000})
         labels = [b["label"] for b in spec["buttons"]]
-        self.assertEqual(labels, ["Close", "Show it in Finder", "Move it to My Passport", "Move all 2 folders (6.2 GB)"])
+        self.assertEqual(labels, ["Close", "Show it in Finder", "Move it to My Passport"],
+                         "one unused folder and one that may be in use today: no Move all")
         self.assertEqual(spec["choices"]["items"][0]["id"], "file:a")
+        cands.append({"id": "work:d", "kind": "folder", "mb": 2000, "label": "d", "path": "/x/d", "root": "/x",
+                      "name": "d", "days": 60})
+        spec = g.free_space_dialog(cands, 18.2, 20, {"name": "My Passport", "path": "/Volumes/My Passport", "free_mb": 900000})
+        self.assertEqual(spec["buttons"][3]["label"], "Move all 2 unused folders (6.9 GB)")
         self.assertTrue(spec["buttons"][3]["args"]["all"])
         self.assertFalse(any(b.get("primary") for b in spec["buttons"]),
                          "Return never moves anything: the dialog can open while someone types elsewhere")
@@ -3549,7 +3554,10 @@ class FreeSpaceTests(unittest.TestCase):
             self.assertFalse(res["ok"], "a file is never moved from here")
             calls.clear()
             res = g.free_space_move(self.cfg, menu, None, everything=True)
-            self.assertEqual(calls, ["b", "c"], "every folder, the vanished one skipped")
+            self.assertEqual(calls, ["b"], "every unused folder, the vanished one skipped; c may be in use today")
+            calls.clear()
+            g.free_space_move(self.cfg, menu, "big:c")
+            self.assertEqual(calls, ["c"], "a folder that may be in use moves only when picked on its own")
             self.assertIn("Stayed: gone", res["text"])
             self.assertFalse(g.free_space_move(self.cfg, {}, "work:b")["ok"], "no list yet")
         finally:

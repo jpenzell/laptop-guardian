@@ -89,6 +89,7 @@ struct GState {
     var updateRemote = ""
     var updateText = ""
     var version = ""
+    var installShort = ""           // the first characters of this Mac's random id, as the beta dashboard lists it
     var extra: [Action] = []        // entries the helper lists for "This Mac's Guardian"; busy = ticked, warning = asked first
 
     var age: Double { Date().timeIntervalSince1970 - ts }
@@ -163,6 +164,7 @@ func loadState(_ url: URL) -> GState? {
     s.updateRemote = d["update_remote"] as? String ?? ""
     s.updateText = d["update_text"] as? String ?? ""
     s.version = d["version"] as? String ?? ""
+    s.installShort = d["install_short"] as? String ?? ""
     for a in d["menu_extra"] as? [[String: Any]] ?? [] {
         guard let id = a["id"] as? String else { continue }
         s.extra.append(Action(id: id, label: a["label"] as? String ?? id, args: a["args"] as? [String: Any] ?? [:],
@@ -846,8 +848,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             alert.messageText = "Welcome to Guardian"
             alert.informativeText = "Guardian watches this Mac's memory and disk and keeps it usable under heavy AI and "
                 + "browser work. It lives in the menu bar as a small shield.\n\nShould it fix safe things on its own "
-                + "(close abandoned helpers, clear rebuildable caches, refresh a bloated AI app while it is idle), "
-                + "or only tell you? You can change this in the shield's Settings at any time."
+                + "(close abandoned helpers, clear rebuildable caches and old logs, empty things that have been in "
+                + "the Trash for over a month), or only tell you? It always asks before refreshing an AI app or "
+                + "moving anything of yours. You can change this in the shield's Settings at any time."
             alert.addButton(withTitle: "Fix safe things on its own")
             alert.addButton(withTitle: "Only tell me")
             autopilot = alert.runModal() == .alertFirstButtonReturn ? "on" : "off"
@@ -1280,7 +1283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator())
         let about = infoItem(s.version.isEmpty ? "Guardian" : "Guardian \(s.version)",
-                             s.advanced ? "advanced" : "basic")
+                             (s.advanced ? "advanced" : "basic") + (s.installShort.isEmpty ? "" : " \u{00B7} Mac \(s.installShort)"))
         menu.addItem(about)
         menu.addItem(ClosureItem("Quit the menu bar icon") { NSApp.terminate(nil) })
     }

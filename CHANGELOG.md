@@ -5,10 +5,29 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
-## 1.4.1 (2026-12-10)
+## 1.4.1 (2026-12-10): beta readiness
 
-- While an update is running, the menu shows "Updating Guardian…" instead of still offering
-  "Update Guardian". A second click was refused anyway, but it looked as if nothing was happening.
+From three independent reviews before the first outside testers.
+
+- **Data safety.** The Trash is emptied only a month after an item went in (its modified date
+  used to decide, so something old trashed today could go at once). Clearing old logs never
+  touches Guardian's own folder, which holds the list of folders moved to a drive. "Move all"
+  only takes folders shown to be unused; a big folder that may be in use moves only when picked.
+- **No surprise choices.** No dialog chooses on Return while you are typing: the share
+  question defaults to Not now and waits for a pause, and Return no longer means Move.
+- **Privacy.** The summary sends app names, issue kinds and error kinds, never error messages,
+  issue titles or helper arguments (they could hold file and drive names). Downloaded copies
+  never hand the diary to an AI account unasked. PRIVACY.md says what feedback carries.
+- **Downloaded copies.** Turn Guardian off and Uninstall Guardian in the menu; refuses to set
+  up from the disk image; explains a missing Command Line Tools install; notifications come
+  from Guardian instead of Script Editor; folder access is a tip, not a warning; in-place
+  updates need both apps signed by the same developer team.
+- **Clearer while working.** A clicked row says "working…" until it is done, and the update
+  row says "Updating Guardian…" instead of offering a second update.
+- **For testers.** docs/TESTERS.md; the menu shows a short Mac code that matches the beta
+  dashboard; the welcome question names the Trash.
+- **Beta server.** Text posted where a number belongs can never become markup on the
+  dashboard; admin pages forbid scripts outright.
 
 ## 1.4.0 (2026-12-09)
 
