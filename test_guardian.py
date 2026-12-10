@@ -3517,6 +3517,8 @@ class FreeSpaceTests(unittest.TestCase):
         self.assertEqual(labels, ["Close", "Show it in Finder", "Move it to My Passport", "Move all 2 folders (6.2 GB)"])
         self.assertEqual(spec["choices"]["items"][0]["id"], "file:a")
         self.assertTrue(spec["buttons"][3]["args"]["all"])
+        self.assertFalse(any(b.get("primary") for b in spec["buttons"]),
+                         "Return never moves anything: the dialog can open while someone types elsewhere")
         no_drive = g.free_space_dialog(cands, 18.2, 20, None)
         self.assertEqual([b["label"] for b in no_drive["buttons"]], ["Close", "Show it in Finder"])
         self.assertIn("Plug in an external drive", no_drive["intro"])
@@ -4013,7 +4015,21 @@ class BetaTests(unittest.TestCase):
         text = json.dumps(p)
         self.assertNotIn(str(g.HOME), text)
         self.assertNotIn("dad", text)
-        self.assertIn("~/Desktop", text, "the error's kind stays readable; the account name does not")
+        self.assertNotIn("secret plan", text, "no file names, even with the account name removed")
+        self.assertEqual(p["errors"][-1], {"job": "dialog", "error": "other"})
+
+    def test_names_that_could_say_whose_mac_it_is_stay_on_it(self):
+        self.assertEqual(g.public_name("ChatGPT"), "ChatGPT")
+        self.assertEqual(g.public_name("Claude helpers (MCP servers)"), "Claude helpers (MCP servers)")
+        self.assertEqual(g.public_name("orphaned MCP server: client-x/mcp/dist/index.js"), "orphaned MCP server")
+        self.assertEqual(g.public_name("node /Users/dad/x.js"), "other")
+        self.assertEqual(g.public_name("one-copy:Josh's Passport"), "one-copy")
+        self.assertEqual(g.public_name("work:Acme v Smith"), "work")
+        self.assertEqual(g.error_kind("CalledProcessError(1, ['ditto', '/Users/dad/Clients/brief.docx'])"),
+                         "CalledProcessError")
+        self.assertEqual(g.error_kind("subprocess.TimeoutExpired(['du'], 60)"), "TimeoutExpired")
+        self.assertEqual(g.error_kind("OSError: [Errno 1] /Volumes/Josh T7"), "OSError")
+        self.assertEqual(g.error_kind("cannot read ~/Desktop/plan.txt"), "other")
 
     def test_the_daily_summary_only_goes_when_the_owner_said_yes(self):
         now = g.time.time()
@@ -4040,6 +4056,20 @@ class BetaTests(unittest.TestCase):
         self.assertEqual(sent[0][1]["install"], g.install_id())
         self.assertFalse(g.beta_checkin_due(yes, g.time.time()), "once a day")
         self.assertTrue(g.beta_checkin_due(yes, g.time.time() + 21 * 3600))
+
+    def test_the_question_defaults_to_not_now(self):
+        seen = {}
+        def ask(text, buttons, default, timeout=0):
+            seen["default"] = default
+            return default                  # someone pressed Return without reading
+        saved = (g.CONFIG_PATH, g.CONFIG_HISTORY)
+        g.CONFIG_PATH, g.CONFIG_HISTORY = g.CONFIG_DIR / "config.json", g.CONFIG_DIR / "history.jsonl"
+        try:
+            self.assertEqual(g.beta_ask(self.cfg, ask=ask), "Not now")
+            self.assertEqual(seen["default"], "Not now")
+            self.assertIsNone(g.load_config(g.CONFIG_PATH)["beta"]["share"], "pressing Return never opts in")
+        finally:
+            g.CONFIG_PATH, g.CONFIG_HISTORY = saved
 
     def test_asked_once_after_an_hour_and_again_a_week_after_not_now(self):
         now = 10 ** 9

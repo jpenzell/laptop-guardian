@@ -2401,7 +2401,8 @@ def free_space_dialog(cands: list, free_gb, floor_gb, volume) -> dict:
     if cands:
         buttons.append({"label": "Show it in Finder", "do": "send", "action": "free_space_reveal"})
     if where and folders:
-        buttons.append({"label": f"Move it to {where}", "do": "send", "action": "free_space_move", "primary": True,
+        # Never the Return key: the dialog can open while someone is typing elsewhere.
+        buttons.append({"label": f"Move it to {where}", "do": "send", "action": "free_space_move",
                         "working": "Copying to the drive and checking the copy (this can take a while)..."})
         if len(folders) > 1:
             total = sum(c["mb"] for c in folders) / 1024
@@ -5169,7 +5170,8 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                         and cfg["mode"] != "observe" and not snap["quiet"] and not dry_run \
                         and t_now - menu.get("free_space_offered", 0.0) > 86400 and not background.busy():
                     present = MacAppOps().user_idle() if IS_MAC else None
-                    if present is not None and present < 600:
+                    # At the Mac, but not in the middle of typing (a dialog takes the keyboard).
+                    if present is not None and cfg["refresh"].get("ask_pause_seconds", 10) <= present < 600:
                         menu["free_space_offered"] = t_now
                         background.submit("free-space", lambda: free_space_build(cfg, menu))
                 for app in quit_tracker(quit_state, running_apps(snap["procs"]), guard):
@@ -5215,7 +5217,7 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                     background.submit("beta-checkin", lambda cfg=cfg: beta_checkin(cfg))
                 elif not snap["quiet"] and beta_ask_due(cfg, now.timestamp(), up_since):
                     present = MacAppOps().user_idle() if IS_MAC else None
-                    if present is not None and present < 120:
+                    if present is not None and cfg["refresh"].get("ask_pause_seconds", 10) <= present < 120:
                         cfg.setdefault("beta", {})["asked"] = now.timestamp()     # not again before the answer
                         background.submit("beta-ask", lambda cfg=cfg: beta_ask(cfg))
             # Daily digest
@@ -6124,10 +6126,28 @@ def redact(text) -> str:
     return t
 
 
+_PLAIN_NAME = re.compile(r"[A-Za-z0-9 ._&+()'-]{1,60}")
+
+
+def public_name(key) -> str:
+    """A process or app name fit to leave the Mac: app names pass; anything carrying a path, an
+    argument or a user-chosen label ("orphaned MCP server: ~/client-x/index.js") keeps only its
+    kind, the part before the colon."""
+    k = str(key or "").split(":", 1)[0].strip()
+    return k if _PLAIN_NAME.fullmatch(k) and "/" not in k else "other"
+
+
+def error_kind(text) -> str:
+    """Only the kind of an error ("CalledProcessError", "OSError"), never its message: messages
+    carry file names, drive names and command arguments."""
+    m = re.match(r"\s*([A-Za-z_][\w.]{0,60})(?=[(:]|\s*$)", str(text or ""))
+    return m.group(1).rsplit(".", 1)[-1] if m else "other"
+
+
 def health_payload(cfg: dict, now: datetime = None) -> dict:
     """The anonymous summary of how this Mac and Guardian did: yesterday's numbers (today's when
-    there is no yesterday yet), the biggest apps by name and size, Guardian's settings, and the
-    kind of each recent error with paths removed."""
+    there is no yesterday yet), the biggest apps by name and size, Guardian's settings, the kinds
+    of open issues and the kind of each recent error. No file, folder, drive or account names."""
     import platform
     now = now or datetime.now()
     try:
@@ -6144,13 +6164,15 @@ def health_payload(cfg: dict, now: datetime = None) -> dict:
         "macos": platform.mac_ver()[0] if IS_MAC else platform.system(), "model": sysctl("hw.model") if IS_MAC else "",
         "arch": platform.machine(), "ram_gb": round((st.get("mem_total_mb") or 0) / 1024) or None,
         "mode": cfg.get("mode"), "autopilot": bool(cfg.get("autopilot")),
-        "refresh": dict(rcfg.get("apps") or {}), "refresh_why": {a: redact(w) for a, w in (st.get("refresh_why") or {}).items()},
+        "refresh": dict(rcfg.get("apps") or {}),
+        "refresh_why": {public_name(a): redact(w)[:120] for a, w in (st.get("refresh_why") or {}).items()},
         "day": day, "disk_free_gb": st.get("disk_free_gb"), "disk_floor_gb": st.get("disk_floor_gb"),
         "swap_gb": round((st.get("swap_used_mb") or 0) / 1024, 1),
-        "top": [[t.get("key"), t.get("gb")] for t in (st.get("top") or [])[:5]],
-        "offenders": [[k, n] for k, n in summary.get("offenders", [])[:5]],
-        "issues": [redact(i.get("title")) for i in (st.get("issues") or [])][:6],
-        "errors": [{"job": redact(e.get("job") or ""), "error": redact(e.get("error"))[:160]} for e in errs],
+        "top": [[public_name(t.get("key")), t.get("gb")] for t in (st.get("top") or [])[:5]],
+        "offenders": [[public_name(k), n] for k, n in summary.get("offenders", [])[:5]],
+        # The kind of each open issue ("disk-low", "grown"), not its title: titles name drives and folders.
+        "issues": [public_name(i.get("id")) for i in (st.get("issues") or [])][:6],
+        "errors": [{"job": public_name(e.get("job")), "error": error_kind(e.get("error"))} for e in errs],
     }
 
 
@@ -6215,7 +6237,8 @@ SHARE_TEXT = ("Help make Guardian better? Once a day it can send an anonymous su
 
 
 def beta_ask(cfg: dict, ask=None) -> str:
-    answer = (ask or ask_dialog)(SHARE_TEXT, ["Not now", "No thanks", "Share"], "Share", timeout=600)
+    # "Not now" is the default: a Return meant for another window must never opt anyone in.
+    answer = (ask or ask_dialog)(SHARE_TEXT, ["Not now", "No thanks", "Share"], "Not now", timeout=600)
     if answer == "Share":
         apply_config_change({"beta": {"share": True, "asked": time.time()}}, "beta: owner chose to share")
     elif answer == "No thanks":
