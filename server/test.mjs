@@ -74,6 +74,18 @@ r = await get(`/admin/install/${ID}`, PASSWORD);
 assert.equal(r.status, 200);
 assert.ok((await r.text()).includes("Mac14,2"));
 assert.equal((await get("/admin/feedback/99999", PASSWORD)).status, 404);
+
+// Anyone can post a check-in: text where a number belongs must never reach a page as markup.
+const EVIL = "8a1d0c2e-1111-4222-8333-944455556666";
+const bad = "<img src=x onerror=alert(1)>";
+assert.equal((await post("/v1/checkin", { install: EVIL, version: "1", day: { slow: bad, errors: bad, refreshes: bad, samples: bad },
+  top: [[bad, bad]], errors: { job: bad } }, day1)).status, 200);
+for (const path of ["/admin", `/admin/install/${EVIL}`]) {
+  r = await get(path, PASSWORD);
+  assert.equal(r.status, 200, path);
+  assert.match(r.headers.get("content-security-policy") || "", /default-src 'none'/, "no scripts can run on admin pages");
+  assert.ok(!(await r.text()).includes("<img src=x"), `${path} shows posted text escaped`);
+}
 assert.equal((await get("/nope")).status, 404);
 assert.equal((await get("/health")).status, 200);
 

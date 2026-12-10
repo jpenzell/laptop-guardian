@@ -120,18 +120,21 @@ function parse(text) {
 }
 
 // What Guardian did that day, in one number: refreshes, trims, tabs slept, disk freed or moved.
+// Anyone can post a check-in, so every number here is forced to be a number before it reaches a page.
+const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+
 export function summarize(p) {
-  const day = p.day || {};
-  const tight = day.samples ? Math.round((100 * (day.tight || 0)) / day.samples) : null;
+  const day = p.day && typeof p.day === "object" ? p.day : {};
+  const tight = n(day.samples) > 0 ? Math.round((100 * n(day.tight)) / n(day.samples)) : null;
   return {
     tight,
-    slow: day.slow || 0,
-    did: (day.refreshes || 0) + (day.trims || 0) + (day.tabs_slept || 0),
-    freed_gb: (((day.freed_mb || 0) + (day.moved_mb || 0)) / 1024).toFixed(1),
-    errors: day.errors || 0,
+    slow: n(day.slow),
+    did: n(day.refreshes) + n(day.trims) + n(day.tabs_slept),
+    freed_gb: ((n(day.freed_mb) + n(day.moved_mb)) / 1024).toFixed(1),
+    errors: n(day.errors),
     disk: p.disk_free_gb,
     floor: p.disk_floor_gb,
-    top: (p.top || []).slice(0, 3).map((t) => `${t[0]} ${t[1]} GB`).join(", "),
+    top: (Array.isArray(p.top) ? p.top : []).slice(0, 3).map((t) => `${Array.isArray(t) ? t[0] : ""} ${Array.isArray(t) ? n(t[1]) : 0} GB`).join(", "),
   };
 }
 
@@ -147,7 +150,14 @@ h1{font-size:22px;margin:4px 0 12px}h2{font-size:16px;margin:24px 0 8px}
 .card b{display:block;font-size:22px}.mute{color:var(--mute)}.warn{color:var(--warn)}
 .wrap{overflow-x:auto}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
 th{font-weight:600;color:var(--mute);font-size:12px}a{color:inherit}pre{white-space:pre-wrap;background:var(--card);padding:10px;border-radius:8px}
-</style></head><body>${body}</body></html>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+</style></head><body>${body}</body></html>`, { headers: {
+    "content-type": "text/html; charset=utf-8",
+    // No scripts at all on these pages: even if something unescaped slipped through, it could not run.
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "cache-control": "no-store",
+  } });
 }
 
 async function dashboard(env, now) {
@@ -155,7 +165,7 @@ async function dashboard(env, now) {
   const since7 = new Date(now.getTime() - 7 * 86400e3).toISOString().slice(0, 10);
   const latest = (await env.DB.prepare(
     `SELECT c.* FROM checkins c JOIN (SELECT install, MAX(day) AS day FROM checkins WHERE day >= ? GROUP BY install) l
-       ON c.install = l.install AND c.day = l.day ORDER BY c.ts DESC`
+       ON c.install = l.install AND c.day = l.day ORDER BY c.ts DESC LIMIT 500`
   ).bind(since30).all()).results || [];
   const fb = (await env.DB.prepare("SELECT id, install, ts, version, note, contact FROM feedback ORDER BY ts DESC LIMIT 100")
     .all()).results || [];
@@ -170,8 +180,8 @@ async function dashboard(env, now) {
     const low = s.disk != null && s.floor != null && s.disk < s.floor;
     rows += `<tr><td><a href="/admin/install/${esc(r.install)}">${esc(r.install.slice(0, 8))}</a></td>
 <td>${esc(r.day)}</td><td>${esc(r.version)}</td><td>${esc(r.model)}<br><span class="mute">macOS ${esc(r.macos)}, ${esc(r.ram_gb)} GB</span></td>
-<td>${s.tight == null ? "-" : s.tight + "%"}</td><td>${s.slow}</td><td>${s.did}${s.freed_gb !== "0.0" ? `<br><span class="mute">${s.freed_gb} GB disk</span>` : ""}</td>
-<td class="${s.errors ? "warn" : ""}">${s.errors}</td><td class="${low ? "warn" : ""}">${esc(s.disk)} GB</td><td>${esc(s.top)}</td></tr>`;
+<td>${s.tight == null ? "-" : esc(s.tight) + "%"}</td><td>${esc(s.slow)}</td><td>${esc(s.did)}${s.freed_gb !== "0.0" ? `<br><span class="mute">${esc(s.freed_gb)} GB disk</span>` : ""}</td>
+<td class="${s.errors ? "warn" : ""}">${esc(s.errors)}</td><td class="${low ? "warn" : ""}">${esc(s.disk)} GB</td><td>${esc(s.top)}</td></tr>`;
   }
   let notes = "";
   for (const f of fb) {
@@ -199,9 +209,9 @@ async function installPage(env, install) {
   for (const r of days) {
     const p = parse(r.payload);
     const s = summarize(p);
-    const errs = (p.errors || []).map((e) => `${esc(e.job || "")} ${esc(e.error || "")}`).join("<br>");
-    rows += `<tr><td>${esc(r.day)}</td><td>${esc(r.version)}</td><td>${s.tight == null ? "-" : s.tight + "%"}</td><td>${s.slow}</td>
-<td>${s.did}</td><td>${esc(s.disk)} GB</td><td>${esc(s.top)}</td><td class="mute">${errs}</td></tr>`;
+    const errs = (Array.isArray(p.errors) ? p.errors : []).map((e) => `${esc((e && e.job) || "")} ${esc((e && e.error) || "")}`).join("<br>");
+    rows += `<tr><td>${esc(r.day)}</td><td>${esc(r.version)}</td><td>${s.tight == null ? "-" : esc(s.tight) + "%"}</td><td>${esc(s.slow)}</td>
+<td>${esc(s.did)}</td><td>${esc(s.disk)} GB</td><td>${esc(s.top)}</td><td class="mute">${errs}</td></tr>`;
   }
   const last = days[0] ? parse(days[0].payload) : {};
   return page(`Mac ${install.slice(0, 8)}`, `<p><a href="/admin">← All Macs</a></p><h1>Mac ${esc(install.slice(0, 8))}</h1>
