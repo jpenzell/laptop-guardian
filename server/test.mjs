@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import { handle, summarize } from "./worker.js";
+import { handle, summarize, cleanHealth } from "./worker.js";
 
 const dir = new URL(".", import.meta.url);
 const db = new DatabaseSync(":memory:");
@@ -88,6 +88,14 @@ for (const path of ["/admin", `/admin/install/${EVIL}`]) {
 }
 assert.equal((await get("/nope")).status, 404);
 assert.equal((await get("/health")).status, 200);
+
+// Only known fields are stored, whatever a client sends.
+const kept = cleanHealth({ install: "x", version: "1", note: "not kept", home: "/Users/dana", day: { slow: 2, path: "/Users/dana" },
+  refresh: { ChatGPT: "ask" }, top: [["ChatGPT", 3.1, "/Users/dana"]], errors: [{ job: "dialog", error: "OSError", extra: "/Users/dana" }] });
+assert.ok(!JSON.stringify(kept).includes("dana"), "nothing outside the known fields is kept");
+assert.equal(kept.day.slow, 2);
+assert.deepEqual(kept.top, [["ChatGPT", 3.1]]);
+assert.equal(cleanHealth("nope"), null);
 
 const s = summarize(health);
 assert.equal(s.tight, 67);

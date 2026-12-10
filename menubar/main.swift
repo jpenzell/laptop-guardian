@@ -453,6 +453,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var sentNote = ""
     private var sentAt: Double = 0
     private var missingTools = false    // Apple's Command Line Tools are not installed yet
+    private var setupUnfinished = false // setup ran and did not finish (macOS refused the helper, say)
     private var pendingAction = ""      // clicked, and the helper has not answered yet
     private var pendingAt: Double = 0
 
@@ -786,6 +787,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // itself to ~/Library/Application Support/Guardian and install from there. An app built
     // from a git clone has no helper inside and skips all of this.
 
+    /// After an update that will not start: put the version kept by the update back in place of this
+    /// one (this copy goes to the Trash) and open it; its own setup then reinstalls its helper.
+    func goBack(to previous: URL) {
+        guard confirm("Go back to the previous version?",
+                      "Guardian puts back the version it had before the last update, moves this one to the Trash, "
+                          + "and restarts. Your settings stay.", button: "Go back") else { return }
+        let here = Bundle.main.bundlePath
+        let q = { (s: String) in "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let script = "sleep 1; mkdir -p ~/.Trash && mv \(q(here)) ~/.Trash/Guardian-\(stamp).app "
+            + "&& /usr/bin/ditto \(q(previous.path)) \(q(here)) && open \(q(here))"
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", script]
+        do { try p.run() } catch {
+            sentNote = "Could not go back: \(error.localizedDescription)"
+            sentAt = Date().timeIntervalSince1970
+            return
+        }
+        NSApp.terminate(nil)
+    }
+
     func setUpFromBundleIfNeeded() {
         guard let res = Bundle.main.resourceURL else { return }
         let helperDir = res.appendingPathComponent("helper", isDirectory: true)
@@ -819,7 +842,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             alert.messageText = "One free download from Apple first"
             alert.informativeText = "Guardian runs on Apple's Command Line Tools, which this Mac does not have yet. "
                 + "Click Install in the window macOS shows next (it takes a few minutes and may ask for this Mac's "
-                + "password), then open Guardian again."
+                + "password). Then choose \u{201C}Finish setting up\u{201D} in the shield's menu, or open Guardian again."
             alert.addButton(withTitle: "Continue")
             alert.runModal()
             let x = Process()
@@ -851,9 +874,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 + "(close abandoned helpers, clear rebuildable caches and old logs, empty things that have been in "
                 + "the Trash for over a month), or only tell you? It always asks before refreshing an AI app or "
                 + "moving anything of yours. You can change this in the shield's Settings at any time."
-            alert.addButton(withTitle: "Fix safe things on its own")
+            // "Only tell me" is the Return-key answer: the safe choice for someone who did not read.
             alert.addButton(withTitle: "Only tell me")
-            autopilot = alert.runModal() == .alertFirstButtonReturn ? "on" : "off"
+            alert.addButton(withTitle: "Fix safe things on its own")
+            autopilot = alert.runModal() == .alertFirstButtonReturn ? "off" : "on"
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
@@ -863,9 +887,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async {
                 guard let me = self else { return }
                 if proc.terminationStatus == 0 {
+                    me.setupUnfinished = false
                     me.sentNote = "Guardian is set up. Its helper is starting."
                 } else {
-                    me.sentNote = "Setup did not finish. Guardian needs Apple's Command Line Tools: macOS offers to install them; open Guardian again afterwards."
+                    me.setupUnfinished = true
+                    me.sentNote = "Setup did not finish. Choose \u{201C}Finish setting up Guardian\u{201D} in this menu to try again."
                 }
                 me.sentAt = Date().timeIntervalSince1970
                 for delay in [3.0, 10.0, 30.0] {
@@ -1047,11 +1073,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 menu.addItem(ClosureItem("Finish setting up (needs Apple's Command Line Tools)\u{2026}") { [weak self] in
                     self?.setUpFromBundleIfNeeded()
                 })
+            } else if setupUnfinished {
+                menu.addItem(ClosureItem("Finish setting up Guardian\u{2026}") { [weak self] in
+                    self?.setUpFromBundleIfNeeded()
+                })
             } else {
                 menu.addItem(ClosureItem("Start it") { [weak self] in self?.startHelper() })
             }
             if !sentNote.isEmpty, Date().timeIntervalSince1970 - sentAt < 60 { menu.addItem(infoItem(sentNote)) }
             menu.addItem(ClosureItem("Open the log folder") { NSWorkspace.shared.open(logsURL) })
+            let previous = home.appendingPathComponent("Library/Application Support/Guardian/previous/Guardian.app")
+            if fm.fileExists(atPath: previous.path) && !Bundle.main.bundlePath.hasPrefix(previous.path) {
+                menu.addItem(ClosureItem("Go back to the previous version\u{2026}") { [weak self] in
+                    self?.goBack(to: previous)
+                })
+            }
             menu.addItem(.separator())
             menu.addItem(ClosureItem("Quit the menu bar icon") { NSApp.terminate(nil) })
             return

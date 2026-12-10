@@ -65,6 +65,38 @@ async function readJson(request) {
 
 const short = (v, n) => (v == null ? null : String(v).slice(0, n));
 
+// What is kept of a health summary: only the fields Guardian sends, each cut to its expected shape,
+// so a changed or hostile client cannot make the server store anything else.
+const DAY_KEYS = ["day", "samples", "tight", "slow", "refreshes", "trims", "freed_mb", "notes", "errors",
+                  "starts", "moved_mb", "tabs_slept"];
+const label = (v) => short(v, 40);
+const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : null);
+const pairs = (v, max) => (Array.isArray(v) ? v.slice(0, max).map((t) => (Array.isArray(t) ? [label(t[0]), num(t[1])] : [null, null])) : []);
+const smallMap = (v, max, val) => {
+  const out = {};
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    for (const [k, x] of Object.entries(v).slice(0, max)) out[label(k)] = val(x);
+  }
+  return out;
+};
+export function cleanHealth(d) {
+  if (!d || typeof d !== "object" || Array.isArray(d)) return null;
+  const day = {};
+  if (d.day && typeof d.day === "object") for (const k of DAY_KEYS) if (k in d.day) day[k] = k === "day" ? short(d.day[k], 10) : num(d.day[k]);
+  return {
+    install: short(d.install, 64), version: short(d.version, 20), kind: short(d.kind, 10),
+    macos: short(d.macos, 20), model: short(d.model, 40), arch: short(d.arch, 12), ram_gb: num(d.ram_gb),
+    mode: short(d.mode, 12), autopilot: d.autopilot === true,
+    refresh: smallMap(d.refresh, 12, (x) => short(x, 8)),
+    refresh_why: smallMap(d.refresh_why, 12, (x) => short(x, 120)),
+    day, disk_free_gb: num(d.disk_free_gb), disk_floor_gb: num(d.disk_floor_gb), swap_gb: num(d.swap_gb),
+    top: pairs(d.top, 5), offenders: pairs(d.offenders, 5),
+    issues: (Array.isArray(d.issues) ? d.issues : []).slice(0, 6).map(label),
+    errors: (Array.isArray(d.errors) ? d.errors : []).slice(0, 5).map((e) => ({
+      job: label(e && e.job), error: label(e && e.error) })),
+  };
+}
+
 async function checkin(env, d, now) {
   const day = now.toISOString().slice(0, 10);
   await env.DB.prepare(
@@ -74,7 +106,7 @@ async function checkin(env, d, now) {
        macos = excluded.macos, model = excluded.model, ram_gb = excluded.ram_gb, kind = excluded.kind,
        payload = excluded.payload`
   ).bind(d.install, day, now.toISOString(), short(d.version, 20), short(d.macos, 20), short(d.model, 40),
-         Number(d.ram_gb) || null, short(d.kind, 10), JSON.stringify(d)).run();
+         Number(d.ram_gb) || null, short(d.kind, 10), JSON.stringify(cleanHealth(d))).run();
   return json({ ok: true });
 }
 
@@ -88,7 +120,7 @@ async function feedback(env, d, now) {
   const r = await env.DB.prepare(
     "INSERT INTO feedback (install, ts, version, note, contact, payload) VALUES (?, ?, ?, ?, ?, ?)"
   ).bind(d.install, now.toISOString(), short(d.version, 20), note.slice(0, 4000), short(d.contact, 200),
-         d.health ? JSON.stringify(d.health) : null).run();
+         d.health ? JSON.stringify(cleanHealth(d.health)) : null).run();
   return json({ ok: true, id: r && r.meta ? r.meta.last_row_id : null });
 }
 

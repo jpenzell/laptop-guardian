@@ -38,6 +38,20 @@ apps. Click a Mac for its history and the exact summary it sent.
 To change the password: put the SHA-256 of the new one in `ADMIN_SHA256` in
 `server/wrangler.toml` (`printf '%s' 'new password' | shasum -a 256`) and push.
 
+## Deleting a tester's data
+
+Every report carries the Mac's code, the 8 characters shown in that Mac's shield menu ("Mac
+1a2b3c4d") and at the start of its row on the dashboard. When a tester asks for their data to be
+removed, ask them for that code and run, in Cloudflare's D1 console for `guardian-beta`:
+
+```sql
+DELETE FROM checkins WHERE install LIKE '1a2b3c4d%';
+DELETE FROM feedback WHERE install LIKE '1a2b3c4d%';
+```
+
+(An assistant with the Cloudflare connector can run this too.) At the end of the beta, empty
+both tables the same way without the `WHERE`, as the privacy note promises.
+
 ## Shipping a fix
 
 Raise `VERSION` in `guardian.py`, add a line to `CHANGELOG.md`, push to `main`, then Actions >

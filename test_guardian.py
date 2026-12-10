@@ -1146,6 +1146,27 @@ class RefreshTests(unittest.TestCase):
         self.assertIn("## Processes stopped or slowed\n- none", report)
         self.assertIn(f"Guardian acted {mine + 2} ({mine} {many}, 1 trim, 1 disk clean-up) times", g.digest_oneliner(1))
 
+    def test_an_app_the_owner_reopened_keeps_its_caches(self):
+        ops = FakeOps()
+        real_sleep = ops.sleep
+
+        def sleep(seconds):          # the owner opens ChatGPT again while Guardian waits after the quit
+            if seconds == 8 and 9100 not in ops.alive_pids:
+                ops.procs.append(P(9100, GPT, rss_mb=500))
+                ops.alive_pids.add(9100)
+            real_sleep(seconds)
+        ops.sleep = sleep
+        rec = g.refresh_app("ChatGPT", self.cfg, ops)
+        self.assertEqual(rec["phase"], "done")
+        self.assertNotIn("clear", [c[0] for c in ops.calls], "its caches are in use again")
+        self.assertNotIn("reopen", [c[0] for c in ops.calls], "already open")
+
+    def test_an_app_that_does_not_come_back_is_reported(self):
+        ops = FakeOps()
+        ops.reopen = lambda bundle: ops.calls.append(("reopen", bundle))   # macOS does not open it
+        rec = g.refresh_app("ChatGPT", self.cfg, ops)
+        self.assertIs(rec["reopened"], False)
+
     def test_refresh_leaves_a_working_agent_alone(self):
         ops = FakeOps(age=30.0)
         rec = g.refresh_app("ChatGPT", self.cfg, ops)
@@ -2159,6 +2180,10 @@ class AheadTests(unittest.TestCase):
         self.assertEqual(ids({home}), [201, 202], "a thread working in the home folder does not shield everything under it")
         cwds[202] = home
         self.assertEqual(ids({home}), [201], "but a helper working in home itself is tied to it")
+        cwds[202] = ""
+        self.assertEqual(ids({home + "/Documents/Codex/2026-11-06/i-fe"}), [201],
+                         "a folder Guardian could not read might be the thread in use: left alone")
+        self.assertEqual(ids(set()), [201, 202], "with no thread in use there is nothing to protect")
         # which folders are in use comes from the threads written in the last half hour
         scan = {"threads": [{"cwd": "~/Documents/Codex/2026-09-09/i-x20", "idle_s": 30, "mb": 1231},
                             {"cwd": "~", "idle_s": 600, "mb": 2},
@@ -3927,6 +3952,12 @@ class AppInstallTests(unittest.TestCase):
         self.assertFalse((g.APP_SUPPORT / "code.old").exists())
         self.assertFalse((g.APP_SUPPORT / "code.new").exists())
 
+    def test_a_helper_macos_refused_to_start_is_not_a_finished_setup(self):
+        said = []
+        rec = g.setup_from_app(self.res, self.tmp / "Guardian.app", "keep", say=said.append, launchd=lambda: False)
+        self.assertFalse(rec["ok"])
+        self.assertIn("did not start", rec["why"])
+
     def test_an_incomplete_app_changes_nothing(self):
         (self.res / "scratch.py").unlink()
         rec = g.setup_from_app(self.res, self.tmp / "Guardian.app", "on", say=lambda t: None, launchd=lambda: self.launched.append(1))
@@ -3976,6 +4007,31 @@ class GoodbyeTests(unittest.TestCase):
         for line in gone.splitlines():
             if line.startswith("rm -rf"):
                 self.assertNotIn(f"'{g.HOME}' ", line + " ", "never the home folder itself")
+
+    def test_the_archive_list_survives_uninstall_even_when_documents_is_refused(self):
+        tmp = g.Path(tempfile.mkdtemp(dir=SANDBOX))
+        saved = (g.HOME, g.LOG_DIR)
+        g.HOME, g.LOG_DIR = tmp / "home", tmp / "logs"
+        try:
+            self.assertEqual(g.keep_archive_record(), ("none", None), "nothing ever moved")
+            g.LOG_DIR.mkdir(parents=True)
+            g.archive_manifest().write_text('{"kind": "archived", "name": "a"}\n')
+            how, first = g.keep_archive_record()
+            self.assertEqual(how, "copied")
+            how, second = g.keep_archive_record()
+            self.assertNotEqual(first, second, "a second uninstall never overwrites the first copy")
+            (g.HOME / "Documents").chmod(0o500)
+            try:
+                how, where = g.keep_archive_record()
+            finally:
+                (g.HOME / "Documents").chmod(0o700)
+            if os.geteuid() != 0:
+                self.assertEqual((how, where), ("kept", g.archive_manifest()))
+            script = g.goodbye_script(full=True, keep=g.archive_manifest())
+            self.assertNotIn(f"'{g.LOG_DIR}'\n", script, "the diary folder itself is not removed")
+            self.assertIn("! -name 'archive.jsonl'", script)
+        finally:
+            g.HOME, g.LOG_DIR = saved
 
     def test_only_a_downloaded_app_offers_uninstall(self):
         ids = lambda: [e["id"] for e in g.menu_extra(g.load_config(g.Path("/nonexistent")))]
@@ -4052,6 +4108,16 @@ class BetaTests(unittest.TestCase):
         self.assertNotIn("dad", text)
         self.assertNotIn("secret plan", text, "no file names, even with the account name removed")
         self.assertEqual(p["errors"][-1], {"job": "dialog", "error": "other"})
+
+    def test_a_refresh_app_added_by_its_path_stays_on_the_mac(self):
+        self.state()
+        cfg = g.deep_merge(self.cfg, {"refresh": {"apps": {"/Users/dana/Apps/Billing Tool.app": "auto",
+                                                            "ChatGPT": "whatever"}}})
+        p = g.health_payload(cfg)
+        self.assertNotIn("dana", json.dumps(p))
+        self.assertEqual(p["refresh"]["other"], "auto")
+        self.assertEqual(p["refresh"]["ChatGPT"], "other", "only the three modes are sent")
+        self.assertEqual(p["refresh"]["Claude"], "ask")
 
     def test_names_that_could_say_whose_mac_it_is_stay_on_it(self):
         self.assertEqual(g.public_name("ChatGPT"), "ChatGPT")
@@ -4200,6 +4266,8 @@ class AppUpdateTests(unittest.TestCase):
         self.assertTrue(rec["ok"], rec)
         self.assertEqual(self.marker(), "new")
         self.assertEqual(sorted(p.name for p in self.app.parent.iterdir()), ["Guardian.app"], "nothing left behind")
+        prev = g.APP_SUPPORT / "previous" / "Guardian.app" / "Contents" / "MacOS" / "Guardian"
+        self.assertEqual(prev.read_text(), "old", "the version that worked is kept, to go back to")
         self.assertTrue(any(c[:2] == ["hdiutil", "detach"] for c in self.calls), "the disk image is closed again")
 
     def test_a_different_developer_is_refused_and_the_old_app_stays(self):

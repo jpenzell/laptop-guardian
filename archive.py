@@ -738,6 +738,11 @@ def restore(row: dict, manifest=None, keep_free_mb: int = 2048, source: str = No
         need = row.get("bytes", 0) // 1048576
         if free - need < keep_free_mb:
             raise ArchiveError(f"it needs {need / 1024:.1f} GB and this Mac has {free / 1024:.1f} GB free")
+        # The drive's copy must still be the one made on the day: a drive can hand back a file that
+        # reads cleanly but changed. Checked against the checksum recorded when the folder moved.
+        if row.get("sha256") and _file_sha256(tar_path) != row["sha256"]:
+            raise ArchiveError("the drive's copy has changed since it was made (its checksum no longer "
+                               "matches); nothing was restored. Try the second copy if there is one")
         tmp = parent / f".guardian-restore-{os.getpid()}"
         try:
             with tarfile.open(tar_path, "r:") as tar:

@@ -1886,12 +1886,18 @@ def refresh_app(app: str, cfg: dict, ops=None, dry_run: bool = False, force: boo
     for p in leftovers:          # helpers of an app that has quit; nothing the owner can see
         ops.term(p)
     freed_mb = 0
-    if rcfg["clear_caches"]:
-        freed_mb = ops.clear_caches(app, running_apps(ops.processes(cfg)) - {app})
-    if rcfg["reopen"]:
+    running_now = running_apps(ops.processes(cfg))
+    reopened_by_owner = app in running_now
+    # If the owner opened it again during those seconds, its caches are in use: leave them.
+    if rcfg["clear_caches"] and not reopened_by_owner:
+        freed_mb = ops.clear_caches(app, running_now - {app})
+    if rcfg["reopen"] and not reopened_by_owner:
         ops.reopen(bundle)
     ops.sleep(rcfg["settle_seconds"])
-    after, _, _ = _refresh_measure(ops, cfg, app)
+    after, _, main_after = _refresh_measure(ops, cfg, app)
+    if rcfg["reopen"] and main_after is None:
+        notify("Guardian", f"{app} did not open again after its refresh. Open it from Applications when you need it.", cfg)
+        rec["reopened"] = False
     back_mb = before["app_mb"] - after["app_mb"]
     out = done("done", f"memory {before['app_mb'] / 1024:.1f}GB -> {after['app_mb'] / 1024:.1f}GB, "
                        f"{freed_mb / 1024:.1f}GB of caches cleared",
@@ -3280,8 +3286,11 @@ def trim_candidates(app: str, procs: list, track: dict, cfg: dict, now: float,
     out = []
     for p in procs:
         t = track.get(p.pid)
+        cwd = (cwds or {}).get(p.pid, "")
         if p.key != app or t is None or not any(m in p.comm for m in marks) or p.pid in parents \
-                or p.ppid in track or tied_to_thread_in_use((cwds or {}).get(p.pid, ""), in_use or set()):
+                or p.ppid in track or tied_to_thread_in_use(cwd, in_use or set()):
+            continue
+        if in_use and not cwd:      # a thread is in use and this helper's folder is unknown: it might be that thread's
             continue
         if p.etime_s >= tcfg["min_age_minutes"] * 60 and now - t["since"] >= tcfg["idle_minutes"] * 60:
             out.append(p)
@@ -4620,10 +4629,17 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
                 _captured(lambda: mcp_cmd(ns, Path(__file__)))
             except Exception as e:  # pragma: no cover
                 log_event("error", error=repr(e), job="uninstall")
-        kept = keep_archive_record() if full else None
-        log_event("uninstall" if full else "turn_off", kept=str(kept) if kept else None)
+        how, where = keep_archive_record() if full else ("none", None)
+        log_event("uninstall" if full else "turn_off", record=how)
+        if how == "kept":
+            # The copy to Documents failed (no access, disk full): the original stays where it is.
+            notify("Guardian", f"Guardian is removed, except the list of folders it moved to a drive: it stays at "
+                               f"{where} because a copy in Documents could not be made.", cfg)
+        elif how == "copied":
+            notify("Guardian", f"The list of folders Guardian moved to a drive is in Documents: {where.name}", cfg)
         say("Removing Guardian from this Mac..." if full else "Turning Guardian off...")
-        (menu.get("spawn") or spawn_detached)(goodbye_script(full=full, app=installed_app_path() if full else None))
+        (menu.get("spawn") or spawn_detached)(goodbye_script(
+            full=full, app=installed_app_path() if full else None, keep=where if how == "kept" else None))
     elif action == "mcp_install":
         def job():
             ns = argparse.Namespace(state="install", client="all", dry_run=False)
@@ -6056,7 +6072,15 @@ def app_update_in_place(chk: dict, app: Path = None, run=_run, download=_downloa
         shutil.rmtree(staged, ignore_errors=True)
         rec["why"] = f"the app could not be replaced ({e.strerror or type(e).__name__})"
         return rec
-    shutil.rmtree(old, ignore_errors=True)
+    # Keep the version that worked, so a new one that will not start can be undone from the menu
+    # ("Go back to the previous version" appears when the helper is not running).
+    prev = APP_SUPPORT / "previous" / "Guardian.app"
+    try:
+        shutil.rmtree(prev, ignore_errors=True)
+        prev.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(old), str(prev))
+    except OSError:
+        shutil.rmtree(old, ignore_errors=True)
     shutil.rmtree(work, ignore_errors=True)
     rec.update(ok=True, version=new_version)
     log_event("update", app_update=True, version=new_version, app=str(app))
@@ -6102,16 +6126,20 @@ def setup_from_app(resources: Path, app: Path, autopilot: str = "keep", say=prin
     elif autopilot == "off":
         apply_config_change({"mode": "nudge", "autopilot": False, "ai": {"auto_apply_tuning": False}}, "setup: only tell me")
     def real_launchd():
-        install(load_config(), CODE_DIR / "guardian.py")
+        if not install(load_config(), CODE_DIR / "guardian.py"):
+            return False
         # the app the owner opened is the one that should start at login, wherever they put it
         sh(["launchctl", "bootout", launchctl_domain(), str(MENU_PLIST)])
         MENU_PLIST.parent.mkdir(parents=True, exist_ok=True)
         MENU_PLIST.write_text(menu_plist_text(app))
+        return True
     # `launchd` is a stand-in for tests: they must never load or unload the real login agent
-    if launchd is not None:
-        launchd()
-    elif IS_MAC:
-        real_launchd()
+    started = launchd() if launchd is not None else (real_launchd() if IS_MAC else True)
+    if started is False:
+        rec["why"] = "macOS did not start Guardian's helper; open Guardian again to retry"
+        say(rec["why"])
+        log_event("setup", version=VERSION, app=str(app), ok=False)
+        return rec
     rec["ok"] = True
     log_event("setup", version=VERSION, app=str(app), autopilot=autopilot)
     return rec
@@ -6193,7 +6221,10 @@ def health_payload(cfg: dict, now: datetime = None) -> dict:
         "macos": platform.mac_ver()[0] if IS_MAC else platform.system(), "model": sysctl("hw.model") if IS_MAC else "",
         "arch": platform.machine(), "ram_gb": round((st.get("mem_total_mb") or 0) / 1024) or None,
         "mode": cfg.get("mode"), "autopilot": bool(cfg.get("autopilot")),
-        "refresh": dict(rcfg.get("apps") or {}),
+        # Only plain app names and the three modes: a custom entry can be a path
+        # ("/Users/dana/Apps/Thing.app"), which would say whose Mac this is.
+        "refresh": {public_name(a): (m if m in ("ask", "auto", "never") else "other")
+                    for a, m in list((rcfg.get("apps") or {}).items())[:12]},
         "refresh_why": {public_name(a): redact(w)[:120] for a, w in (st.get("refresh_why") or {}).items()},
         "day": day, "disk_free_gb": st.get("disk_free_gb"), "disk_floor_gb": st.get("disk_floor_gb"),
         "swap_gb": round((st.get("swap_used_mb") or 0) / 1024, 1),
@@ -6745,10 +6776,12 @@ def launchctl_domain() -> str:
     return f"gui/{os.getuid()}"
 
 
-def install(cfg: dict, script: Path):
+def install(cfg: dict, script: Path) -> bool:
+    """True when launchd took the helper. On a refusal the helper's login item is removed again, so
+    the app sees an unfinished setup and offers to finish it instead of believing it is done."""
     if not IS_MAC:
         print("install: launchd is macOS only. On Linux run `guardian.py watch` under systemd --user or tmux.")
-        return
+        return False
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     if not CONFIG_PATH.exists():
@@ -6764,36 +6797,54 @@ def install(cfg: dict, script: Path):
     if out.returncode != 0:
         print(f"launchctl bootstrap failed: {out.stderr.strip()}")
         print(f"try: launchctl bootout {launchctl_domain()} {PLIST_PATH}; launchctl bootstrap {launchctl_domain()} {PLIST_PATH}")
-        return
+        log_event("error", error="launchctl bootstrap refused", job="install")
+        try:
+            PLIST_PATH.unlink()
+        except OSError:
+            pass
+        return False
     print(f"installed {LABEL}: starts at login, restarted if it dies, logs in {LOG_DIR}")
     print(f"status:  python3 {script} status      log: tail -f {EVENTS_PATH}")
     notify("Guardian", "Installed. I'll stay quiet until memory pressure actually rises.", cfg)
+    return True
 
 
 TURN_OFF_TEXT = ("Guardian stops completely: no watching, no notifications, nothing sent. Your settings stay on "
                  "this Mac. To turn it back on, open Guardian from the Applications folder.")
 UNINSTALL_TEXT = ("Guardian removes itself from this Mac: its helper, its login items, its settings and its diary, "
                   "and any connection to Claude or ChatGPT it added. The app goes to the Trash. Nothing of yours is "
-                  "deleted. If Guardian moved folders to a drive, the list of them is kept in your Documents folder "
-                  "as \"Guardian archive list.jsonl\"; the folders themselves stay on the drive.")
+                  "deleted. If Guardian moved folders to a drive, a dated copy of the list of them is saved in your "
+                  "Documents folder first; the folders themselves stay on the drive.")
 
 
 def keep_archive_record():
     """Before an uninstall deletes the diary: copy the record of what is on which drive (with its
-    checksums) to Documents, where the owner can find it. None when nothing was ever moved."""
+    checksums) to Documents under a name of its own, and read the copy back.
+    ("none", None) when nothing was ever moved; ("copied", path) when the copy checks out;
+    ("kept", original) when it could not be made: the uninstall then leaves the original."""
     src = archive_manifest()
     try:
-        if src.is_file() and src.stat().st_size:
-            dst = HOME / "Documents" / "Guardian archive list.jsonl"
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-            return dst
+        if not (src.is_file() and src.stat().st_size):
+            return "none", None
+    except OSError:
+        return "none", None
+    try:
+        stamp = datetime.now().strftime("%Y-%m-%d %H%M")
+        dst = HOME / "Documents" / f"Guardian archive list {stamp}.jsonl"
+        n = 2
+        while dst.exists():
+            dst = HOME / "Documents" / f"Guardian archive list {stamp} ({n}).jsonl"
+            n += 1
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        if dst.read_bytes() == src.read_bytes():
+            return "copied", dst
     except OSError as e:
         log_event("error", error=repr(e), job="uninstall")
-    return None
+    return "kept", src
 
 
-def goodbye_script(full: bool, app=None) -> str:
+def goodbye_script(full: bool, app=None, keep=None) -> str:
     """Shell for turning Guardian off (both login items unloaded and removed; code, settings and diary
     stay, so opening the app sets it up again) or uninstalling it (all of Guardian's own files too, and
     the app to the Trash). It runs detached because unloading the helper ends this very process."""
@@ -6804,7 +6855,11 @@ def goodbye_script(full: bool, app=None) -> str:
         lines += [f"launchctl bootout {dom}/{label} 2>/dev/null", f"rm -f {q(plist)}"]
     lines.append("pkill -x Guardian 2>/dev/null")
     if full:
-        lines += [f"rm -rf {q(APP_SUPPORT)} {q(CONFIG_DIR)} {q(LOG_DIR)}"]
+        if keep is not None:        # one file of the diary folder stays: the archive list
+            lines += [f"rm -rf {q(APP_SUPPORT)} {q(CONFIG_DIR)}",
+                      f"find {q(LOG_DIR)} -mindepth 1 -maxdepth 1 ! -name {q(Path(keep).name)} -exec rm -rf {{}} +"]
+        else:
+            lines += [f"rm -rf {q(APP_SUPPORT)} {q(CONFIG_DIR)} {q(LOG_DIR)}"]
         if app:
             lines.append(f"mkdir -p ~/.Trash && mv {q(app)} ~/.Trash/ 2>/dev/null || true")
     return "\n".join(lines) + "\n"

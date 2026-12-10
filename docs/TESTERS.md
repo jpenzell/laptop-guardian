@@ -15,9 +15,12 @@ of the screen as a small shield.
 1. Download **Guardian.dmg** from
    [the release page](https://github.com/jpenzell/laptop-guardian/releases/latest).
 2. Open it and drag **Guardian** into the **Applications** folder. Don't open it from the
-   disk image window; Guardian will ask you to move it first.
+   disk image window; Guardian will ask you to move it first. If macOS asks for an
+   administrator's password and you don't have one (a work or family Mac set up for you),
+   make a folder called **Applications** inside your home folder and put Guardian there
+   instead; it works the same.
 3. Open Guardian from Applications. It asks one question: fix safe things on its own, or only
-   tell you. Either is fine; you can change it later in the shield's Settings.
+   tell you. **Only tell me** is the safe start; you can change it later in the shield's Settings.
 4. If macOS says Guardian needs Apple's **Command Line Tools**, click **Install** in the
    window macOS shows. It is a free download from Apple that takes a few minutes and may ask
    for your Mac's password. Then open Guardian again.
@@ -52,12 +55,16 @@ each fix is one click in the shield's menu.
 All of these are in the shield's menu:
 
 - **Pause**: no notifications and no actions for 30 minutes, an hour, 3 hours or until
-  tomorrow. It resumes by itself.
+  tomorrow. It resumes by itself. If you added the Chrome extension, it keeps putting tabs to
+  sleep during a pause; turn it off on Chrome's Extensions page if you want tabs left alone.
 - **This Mac's Guardian → Turn Guardian off…**: stops it completely and keeps your settings.
   Open Guardian from Applications to turn it back on.
 - **This Mac's Guardian → Uninstall Guardian…**: removes Guardian and everything it keeps on
   your Mac, and puts the app in the Trash. Your own files are untouched. If Guardian ever moved
-  folders to a drive, the list of them is kept in Documents as "Guardian archive list.jsonl".
+  folders to a drive, a dated copy of the list of them is saved in your Documents folder.
+
+If an update ever leaves the shield saying Guardian isn't running, choose **Go back to the
+previous version…** in its menu. That puts back the version you had before.
 
 ## Telling us how it went
 

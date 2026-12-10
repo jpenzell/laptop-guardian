@@ -27,7 +27,15 @@ From three independent reviews before the first outside testers.
 - **For testers.** docs/TESTERS.md; the menu shows a short Mac code that matches the beta
   dashboard; the welcome question names the Trash.
 - **Beta server.** Text posted where a number belongs can never become markup on the
-  dashboard; admin pages forbid scripts outright.
+  dashboard; admin pages forbid scripts outright; it keeps only the fields Guardian sends.
+- **From Codex's review.** Restoring a moved folder checks the drive's copy against the
+  checksum taken when it was moved. Uninstall keeps a dated, checked copy of the list of moved
+  folders. Setup says so when macOS refuses to start the helper and offers "Finish setting up".
+  An update keeps the previous version, and "Go back to the previous version…" appears if the
+  new one will not start. A refresh leaves caches alone if you reopened the app meanwhile, and
+  says so if the app does not come back. Helpers whose folder is unknown are left alone while
+  a thread is in use. The welcome question starts on "Only tell me". Refresh settings added by
+  path are sent only as "other".
 
 ## 1.4.0 (2026-12-09)
 

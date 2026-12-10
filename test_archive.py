@@ -439,6 +439,22 @@ class CopyTests(Base):
         self.assertEqual([r["kind"] for r in archive.read_manifest(self.manifest)], ["archived"])
         self.assertEqual([n for n in os.listdir(self.root) if n.startswith(".guardian-restore")], [])
 
+    def test_restore_refuses_a_drive_copy_that_changed_since_it_was_made(self):
+        src = self.work_folder()
+        archive.archive_one(self.cand(src), self.drive, manifest=self.manifest)
+        row = archive.read_manifest(self.manifest)[0]
+        self.assertTrue(row.get("sha256"))
+        tar = Path(row["archive"])
+        data = bytearray(tar.read_bytes())
+        i = data.find(b"r" * 64)            # inside report.html: the tar still reads cleanly
+        self.assertGreater(i, 0)
+        data[i] = ord("y")
+        tar.write_bytes(bytes(data))
+        res = archive.restore(row, manifest=self.manifest, keep_free_mb=0)
+        self.assertFalse(res["ok"])
+        self.assertIn("changed since it was made", res["why"])
+        self.assertFalse(src.exists(), "nothing half-restored")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
