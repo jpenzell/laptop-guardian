@@ -5,6 +5,11 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## 1.4.1 (2026-12-10)
+
+- While an update is running, the menu shows "Updating Guardian…" instead of still offering
+  "Update Guardian". A second click was refused anyway, but it looked as if nothing was happening.
+
 ## 1.4.0 (2026-12-09)
 
 - **Beta feedback.** *Send feedback…* under This Mac's Guardian: a note, an optional reply

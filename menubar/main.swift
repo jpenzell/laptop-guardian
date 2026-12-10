@@ -1006,7 +1006,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // ---- what just happened
         let now = Date().timeIntervalSince1970
-        if !s.busy.isEmpty {
+        let updating = s.busy == "menu:update"
+        if updating {
+            menu.addItem(infoItem("Updating Guardian (a minute or two)..."))
+        } else if !s.busy.isEmpty {
             menu.addItem(infoItem("Working: \(s.busy.replacingOccurrences(of: "menu:", with: ""))..."))
         }
         if !s.lastText.isEmpty, now - s.lastTS < 900, s.lastTS >= sentAt - 2 {
@@ -1019,7 +1022,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         // ---- a newer version is published (the helper only looks; nothing is pulled until this click)
-        if s.updateBehind > 0 {
+        if s.updateBehind > 0 && !updating {
             let n = s.updateBehind
             let row = ClosureItem("Update Guardian (\(n) new change\(n == 1 ? "" : "s"))\u{2026}") { [weak self] in
                 guard let me = self else { return }

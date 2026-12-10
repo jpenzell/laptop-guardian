@@ -1943,6 +1943,21 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(ops.calls, [])
         self.assertIn("not on the list", menu["last_action"]["text"])
 
+    def test_while_an_update_runs_the_menu_offers_no_second_one(self):
+        import threading
+        menu = self.menu(update={"behind": 3, "remote": "abc", "checked": g.time.time()})
+        self.assertEqual(g.build_state(self.cfg, self.snap(), menu)["update_behind"], 3)
+        go = threading.Event()
+        self.assertTrue(menu["background"].submit("menu:update", lambda: go.wait(10)))
+        try:
+            st = g.build_state(self.cfg, self.snap(), menu)
+            self.assertEqual((st["update_behind"], st["updating"], st["busy"]), (0, True, "menu:update"))
+        finally:
+            go.set()
+            menu["background"].thread.join(10)
+        st = g.build_state(self.cfg, self.snap(), menu)
+        self.assertEqual((st["update_behind"], st["updating"]), (3, False))
+
     def test_a_click_can_ask_for_the_next_quiet_moment_and_take_it_back(self):
         ops = FakeOps(age=77.0)
         changed, menu = self.click({"action": "refresh", "app": "ChatGPT", "when_quiet": True},

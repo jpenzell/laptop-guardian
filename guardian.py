@@ -44,7 +44,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -4131,6 +4131,7 @@ def build_state(cfg: dict, snap: dict, menu: dict) -> dict:
     else:
         headline = "All good"
     bg = menu.get("background")
+    updating = bool(bg is not None and bg.busy() and bg.name == "menu:update")
     rcfg = cfg.get("refresh") or {}
     running = {g["key"] for g in snap["groups"]}
     return {
@@ -4159,7 +4160,9 @@ def build_state(cfg: dict, snap: dict, menu: dict) -> dict:
                             for a, st in sorted((menu.get("refresh_state") or {}).items()) if refresh_waiting(st)],
         "trim": menu.get("trim") or [],
         "chrome_running": "Google Chrome" in running,
-        "update_behind": (menu.get("update") or {}).get("behind") or 0,
+        # While an update runs, the menu offers no second one (a click would only be refused).
+        "update_behind": 0 if updating else (menu.get("update") or {}).get("behind") or 0,
+        "updating": updating,
         "update_remote": (menu.get("update") or {}).get("remote"),
         "update_text": update_confirm_text(),
         "advanced": bool((cfg.get("menu") or {}).get("advanced")),
