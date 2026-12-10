@@ -3955,6 +3955,33 @@ class AppInstallTests(unittest.TestCase):
         self.assertEqual((none["behind"], none["error"]), (0, None), "no release published yet is not an error")
 
 
+class GoodbyeTests(unittest.TestCase):
+    def test_turning_off_keeps_files_and_uninstall_removes_only_guardians_own(self):
+        off = g.goodbye_script(full=False)
+        self.assertIn(f"launchctl bootout gui/{os.getuid()}/{g.LABEL}", off)
+        self.assertIn(f"launchctl bootout gui/{os.getuid()}/{g.MENU_LABEL}", off)
+        self.assertIn(str(g.PLIST_PATH), off)
+        self.assertNotIn("rm -rf", off, "off is not uninstall: settings and diary stay")
+        gone = g.goodbye_script(full=True, app=g.Path("/Applications/Guardian.app"))
+        self.assertIn(f"rm -rf '{g.APP_SUPPORT}' '{g.CONFIG_DIR}' '{g.LOG_DIR}'", gone)
+        self.assertIn("mv '/Applications/Guardian.app' ~/.Trash/", gone)
+        for line in gone.splitlines():
+            if line.startswith("rm -rf"):
+                self.assertNotIn(f"'{g.HOME}' ", line + " ", "never the home folder itself")
+
+    def test_only_a_downloaded_app_offers_uninstall(self):
+        ids = lambda: [e["id"] for e in g.menu_extra(g.load_config(g.Path("/nonexistent")))]
+        real = g.is_app_install
+        try:
+            g.is_app_install = lambda repo=None: True
+            self.assertIn("uninstall_app", ids())
+            self.assertIn("turn_off", ids())
+            g.is_app_install = lambda repo=None: False
+            self.assertNotIn("uninstall_app", ids())
+        finally:
+            g.is_app_install = real
+
+
 class BetaServerAddressTests(unittest.TestCase):
     def test_the_release_points_at_the_live_server(self):
         self.assertTrue(g.BETA_SERVER.startswith("https://"))
@@ -4174,6 +4201,13 @@ class AppUpdateTests(unittest.TestCase):
         self.assertIn("same developer", rec["why"])
         self.assertEqual(self.marker(), "old")
         self.assertTrue(any(c[:2] == ["hdiutil", "detach"] for c in self.calls))
+
+    def test_an_unsigned_install_never_takes_an_update_in_place(self):
+        self.team["old"] = "not set"            # an ad-hoc build: no team to compare against
+        rec = self.update()
+        self.assertFalse(rec["ok"])
+        self.assertIn("download page", rec["why"])
+        self.assertEqual(self.marker(), "old")
 
     def test_an_app_apple_has_not_approved_is_refused(self):
         self.spctl = "rejected\nsource=no usable signature\n"

@@ -450,6 +450,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var shown = ""
     private var sentNote = ""
     private var sentAt: Double = 0
+    private var missingTools = false    // Apple's Command Line Tools are not installed yet
+    private var pendingAction = ""      // clicked, and the helper has not answered yet
+    private var pendingAt: Double = 0
+
+    /// True from the click until the helper is done, so the row says so instead of inviting a second click.
+    func isWorking(_ action: String, _ s: GState) -> Bool {
+        if s.busy == "menu:\(action)" { return true }
+        let now = Date().timeIntervalSince1970
+        return pendingAction == action && now - pendingAt < 20 && s.lastTS < pendingAt
+    }
+
+    func workingRow(_ title: String) -> ClosureItem {
+        let row = ClosureItem("\(title) \u{2014} working\u{2026}")
+        row.isEnabled = false
+        row.image = symbol("hourglass", .systemBlue)
+        row.toolTip = "Guardian is on it. The menu says when it is done."
+        return row
+    }
     private var pageShownTS = Date().timeIntervalSince1970     // pages from before this launch are old news
     private var pageWindow: NSWindow?
     private var dialogWindow: NSWindow?
@@ -771,6 +789,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let helperDir = res.appendingPathComponent("helper", isDirectory: true)
         let script = helperDir.appendingPathComponent("guardian.py")
         guard fm.fileExists(atPath: script.path) else { return }
+        // Opened straight from the disk image (or from Downloads, which macOS runs from a hidden
+        // copy): a login item pointing there is gone after the next restart. Applications first.
+        let here = Bundle.main.bundlePath
+        if here.hasPrefix("/Volumes/") || here.contains("/AppTranslocation/") {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Move Guardian to Applications first"
+            alert.informativeText = "Guardian is running from the disk image (or from Downloads). Drag Guardian into "
+                + "the Applications folder, then open it from there. It will not set itself up from here, because "
+                + "it would stop working once the disk image is ejected."
+            alert.addButton(withTitle: "Open Applications")
+            alert.addButton(withTitle: "Quit")
+            if alert.runModal() == .alertFirstButtonReturn {
+                NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications"))
+            }
+            NSApp.terminate(nil)
+            return
+        }
+        // Apple's Command Line Tools hold the Python the helper runs on. Without them, say so and
+        // let macOS offer the free download, instead of a helper that silently never starts.
+        if !fm.fileExists(atPath: "/Library/Developer/CommandLineTools/usr/bin/python3")
+            && !fm.fileExists(atPath: "/Applications/Xcode.app/Contents/Developer/usr/bin/python3") {
+            missingTools = true
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "One free download from Apple first"
+            alert.informativeText = "Guardian runs on Apple's Command Line Tools, which this Mac does not have yet. "
+                + "Click Install in the window macOS shows next (it takes a few minutes and may ask for this Mac's "
+                + "password), then open Guardian again."
+            alert.addButton(withTitle: "Continue")
+            alert.runModal()
+            let x = Process()
+            x.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+            x.arguments = ["--install"]
+            try? x.run()
+            return
+        }
+        missingTools = false
         let bundled = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         let marker = home.appendingPathComponent("Library/Application Support/Guardian/code/VERSION")
         let installed = ((try? String(contentsOf: marker, encoding: .utf8)) ?? "")
@@ -779,7 +835,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let agentText = (try? String(contentsOf: agent, encoding: .utf8)) ?? ""
         // a helper installed from a git clone belongs to whoever cloned it: leave it alone
         if !agentText.isEmpty && !agentText.contains("Application Support/Guardian/code") { return }
-        if installed == bundled && !agentText.isEmpty { return }
+        // Same version, and the login item already opens this copy of the app: nothing to do.
+        let menuAgent = home.appendingPathComponent("Library/LaunchAgents/\(helperLabel).menu.plist")
+        let menuText = (try? String(contentsOf: menuAgent, encoding: .utf8)) ?? ""
+        if installed == bundled && !agentText.isEmpty && menuText.contains(here) { return }
         var autopilot = "keep"
         if installed.isEmpty {
             NSApp.activate(ignoringOtherApps: true)
@@ -873,6 +932,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try fm.moveItem(at: tmp, to: final)       // the helper never sees half a file
             sentNote = note
             sentAt = Date().timeIntervalSince1970
+            pendingAction = action
+            pendingAt = sentAt
         } catch {
             sentNote = "Could not send that to the helper."
             sentAt = Date().timeIntervalSince1970
@@ -979,7 +1040,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                        : "Last heard from \(ago(state!.ts)).", color: .systemOrange, glyph: .down)
             menu.addItem(head)
             menu.addItem(.separator())
-            menu.addItem(ClosureItem("Start it") { [weak self] in self?.startHelper() })
+            if missingTools {
+                menu.addItem(ClosureItem("Finish setting up (needs Apple's Command Line Tools)\u{2026}") { [weak self] in
+                    self?.setUpFromBundleIfNeeded()
+                })
+            } else {
+                menu.addItem(ClosureItem("Start it") { [weak self] in self?.startHelper() })
+            }
             if !sentNote.isEmpty, Date().timeIntervalSince1970 - sentAt < 60 { menu.addItem(infoItem(sentNote)) }
             menu.addItem(ClosureItem("Open the log folder") { NSWorkspace.shared.open(logsURL) })
             menu.addItem(.separator())
@@ -1046,17 +1113,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for issue in s.issues {
                 let title = issue.action == nil ? issue.title : "\(issue.title)"
                 let row: ClosureItem
-                if let a = issue.action {
+                if let a = issue.action, isWorking(a.id, s) {
+                    row = workingRow(title)
+                } else if let a = issue.action {
                     row = ClosureItem(title) { [weak self] in self?.perform(a) }
                 } else {
                     row = ClosureItem(title)
                     row.isEnabled = false
                 }
-                switch issue.severity {
+                if row.image == nil { switch issue.severity {
                 case "crit": row.image = symbol("exclamationmark.octagon.fill", .systemRed)
                 case "warn": row.image = symbol("exclamationmark.triangle.fill", .systemOrange)
                 default: row.image = symbol("lightbulb.fill", .systemTeal)
-                }
+                } }
                 let hint = issue.action.map { "\($0.label). " } ?? ""
                 let under = detailLines(row, hint + issue.detail)
                 row.toolTip = hint + issue.detail
@@ -1198,6 +1267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let mm = NSMenu()
             mm.autoenablesItems = false
             for a in s.extra {
+                if a.id != "set" && isWorking(a.id, s) { mm.addItem(workingRow(a.label)); continue }
                 mm.addItem(ClosureItem(a.label, checked: a.busy) { [weak self] in
                     guard let me = self else { return }
                     if a.warning.isEmpty || me.confirm(a.label, a.warning, button: "OK") {

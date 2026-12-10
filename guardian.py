@@ -4196,6 +4196,9 @@ def menu_extra(cfg: dict) -> list:
                      "in their settings is changed. Quit and reopen those apps afterwards.")},
         {"id": "doctor", "label": "Run a check-up", "args": {}},
     ] + ([
+        {"id": "turn_off", "label": "Turn Guardian off\u2026", "args": {}, "confirm": TURN_OFF_TEXT},
+        {"id": "uninstall_app", "label": "Uninstall Guardian\u2026", "args": {}, "confirm": UNINSTALL_TEXT},
+    ] if is_app_install() else []) + ([
         {"id": "feedback", "label": "Send feedback\u2026", "args": {}},
         {"id": "set", "label": "Share an anonymous daily health summary", "args": {"key": "share", "value": not share_on},
          "checked": share_on},
@@ -4600,6 +4603,18 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
                 n = chk["behind"]
                 say(f"{n} new change{'s' if n != 1 else ''} published. Click \"Update Guardian\" at the top of this menu.")
         later(job, "Checking for a newer version...")
+    elif action in ("turn_off", "uninstall_app"):
+        full = action == "uninstall_app"
+        if full:
+            try:
+                ns = argparse.Namespace(state="uninstall", client="all", dry_run=False)
+                _captured(lambda: mcp_cmd(ns, Path(__file__)))
+            except Exception as e:  # pragma: no cover
+                log_event("error", error=repr(e), job="uninstall")
+        kept = keep_archive_record() if full else None
+        log_event("uninstall" if full else "turn_off", kept=str(kept) if kept else None)
+        say("Removing Guardian from this Mac..." if full else "Turning Guardian off...")
+        (menu.get("spawn") or spawn_detached)(goodbye_script(full=full, app=installed_app_path() if full else None))
     elif action == "mcp_install":
         def job():
             ns = argparse.Namespace(state="install", client="all", dry_run=False)
@@ -5996,8 +6011,11 @@ def app_update_in_place(chk: dict, app: Path = None, run=_run, download=_downloa
             rec["why"] = "Apple has not approved the new app"
             return rec
         new_team, old_team = app_team(new, run), app_team(app, run)
-        if not new_team or (old_team and new_team != old_team):
-            rec["why"] = "the new app is not from the same developer"
+        # Both signed by a developer team, and the same one. An unsigned or ad-hoc install has no team
+        # to compare against, so it is never swapped in place: it gets the download page instead.
+        if not old_team or new_team != old_team:
+            rec["why"] = ("this copy of Guardian is not signed, so it is updated from the download page"
+                          if not old_team else "the new app is not from the same developer")
             return rec
         try:
             import plistlib
@@ -6739,6 +6757,51 @@ def install(cfg: dict, script: Path):
     print(f"installed {LABEL}: starts at login, restarted if it dies, logs in {LOG_DIR}")
     print(f"status:  python3 {script} status      log: tail -f {EVENTS_PATH}")
     notify("Guardian", "Installed. I'll stay quiet until memory pressure actually rises.", cfg)
+
+
+TURN_OFF_TEXT = ("Guardian stops completely: no watching, no notifications, nothing sent. Your settings stay on "
+                 "this Mac. To turn it back on, open Guardian from the Applications folder.")
+UNINSTALL_TEXT = ("Guardian removes itself from this Mac: its helper, its login items, its settings and its diary, "
+                  "and any connection to Claude or ChatGPT it added. The app goes to the Trash. Nothing of yours is "
+                  "deleted. If Guardian moved folders to a drive, the list of them is kept in your Documents folder "
+                  "as \"Guardian archive list.jsonl\"; the folders themselves stay on the drive.")
+
+
+def keep_archive_record():
+    """Before an uninstall deletes the diary: copy the record of what is on which drive (with its
+    checksums) to Documents, where the owner can find it. None when nothing was ever moved."""
+    src = archive_manifest()
+    try:
+        if src.is_file() and src.stat().st_size:
+            dst = HOME / "Documents" / "Guardian archive list.jsonl"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            return dst
+    except OSError as e:
+        log_event("error", error=repr(e), job="uninstall")
+    return None
+
+
+def goodbye_script(full: bool, app=None) -> str:
+    """Shell for turning Guardian off (both login items unloaded and removed; code, settings and diary
+    stay, so opening the app sets it up again) or uninstalling it (all of Guardian's own files too, and
+    the app to the Trash). It runs detached because unloading the helper ends this very process."""
+    q = lambda p: "'" + str(p).replace("'", "'\\''") + "'"
+    dom = launchctl_domain()
+    lines = ["sleep 2"]
+    for label, plist in ((MENU_LABEL, MENU_PLIST), (LABEL, PLIST_PATH)):
+        lines += [f"launchctl bootout {dom}/{label} 2>/dev/null", f"rm -f {q(plist)}"]
+    lines.append("pkill -x Guardian 2>/dev/null")
+    if full:
+        lines += [f"rm -rf {q(APP_SUPPORT)} {q(CONFIG_DIR)} {q(LOG_DIR)}"]
+        if app:
+            lines.append(f"mkdir -p ~/.Trash && mv {q(app)} ~/.Trash/ 2>/dev/null || true")
+    return "\n".join(lines) + "\n"
+
+
+def spawn_detached(script: str):
+    subprocess.Popen(["/bin/sh", "-c", script], start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def uninstall():
