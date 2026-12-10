@@ -128,6 +128,13 @@ class ScratchTests(unittest.TestCase):
         self.assertTrue((self.home / "Library/Logs/Claude/mcp.log").exists())
         self.assertTrue((self.home / "Library/Logs/Claude").is_dir(), "log folders are left for the app")
 
+    def test_guardians_own_record_is_never_an_old_log(self):
+        record = self.home / "Library/Logs/guardian/archive.jsonl"
+        mk(record, 4, age_days=400)
+        scratch.reclaim("safe-old", self.home, dry_run=False)
+        self.assertTrue(record.exists(), "the list of what is on the drive must survive clean-up")
+        self.assertFalse((self.home / "Library/Logs/old.log").exists(), "other old logs still go")
+
     def test_the_trash_is_emptied_only_a_month_after_things_went_in(self):
         real = scratch.time.time
         try:

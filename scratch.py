@@ -513,7 +513,10 @@ def _reclaim_old_files(p: Path, days: int, dry_run: bool):
     (apps assume their log folder exists). Returns (KB freed, files)."""
     freed_kb = n = 0
     for root, dirs, files in os.walk(p, followlinks=False):
-        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+        # Guardian's own folder holds the record of what was moved to a drive (archive.jsonl) and
+        # its diary: never cleared as "old logs", however long ago it was written.
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))
+                   and not os.path.join(root, d).endswith(os.path.join("Library", "Logs", "guardian"))]
         for f in files:
             fp = Path(root) / f
             if fp.is_symlink() or not _older_than(fp, days):
