@@ -1,0 +1,151 @@
+# What a tester does with the published download, on a clean GitHub Mac: download Guardian.dmg,
+# check Apple accepts it, drag it into Applications, let it set itself up, send feedback, then
+# uninstall from the menu. A second job installs an older release and clicks "Update Guardian".
+# Menu clicks are made the way the shield makes them: a request file the helper picks up.
+name: Install test
+
+on:
+  workflow_dispatch:
+    inputs:
+      update_from:
+        description: "Older release to install before clicking Update"
+        default: "v1.4.0"
+
+permissions:
+  contents: read
+
+jobs:
+  fresh:
+    name: Fresh install (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download the published Guardian.dmg
+        run: |
+          set -euo pipefail
+          url=$(gh api repos/${{ github.repository }}/releases/latest --jq '.assets[] | select(.name=="Guardian.dmg") | .browser_download_url')
+          tag=$(gh api repos/${{ github.repository }}/releases/latest --jq .tag_name)
+          echo "latest release: $tag"
+          curl -fsSL -o ~/Downloads/Guardian.dmg "$url"
+          # a browser marks downloads as from the internet; do the same so macOS checks it as it would
+          xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" ~/Downloads/Guardian.dmg
+          ls -l ~/Downloads/Guardian.dmg
+      - name: macOS accepts the disk image and the app
+        run: |
+          set -euo pipefail
+          spctl -a -t open --context context:primary-signature -vv ~/Downloads/Guardian.dmg 2>&1 | tee /tmp/dmg.txt
+          grep -q "source=Notarized Developer ID" /tmp/dmg.txt
+          hdiutil attach -nobrowse -mountpoint /tmp/gmnt ~/Downloads/Guardian.dmg >/dev/null
+          ls /tmp/gmnt
+          ditto /tmp/gmnt/Guardian.app /Applications/Guardian.app
+          hdiutil detach /tmp/gmnt >/dev/null
+          spctl -a -vv /Applications/Guardian.app 2>&1 | tee /tmp/app.txt
+          grep -q "source=Notarized Developer ID" /tmp/app.txt
+          codesign -dv /Applications/Guardian.app 2>&1 | grep -E "Authority=Developer ID Application|TeamIdentifier"
+          defaults read /Applications/Guardian.app/Contents/Info CFBundleShortVersionString
+      - name: First launch sets Guardian up (as the app does after the welcome question)
+        run: |
+          set -euo pipefail
+          H=/Applications/Guardian.app/Contents/Resources/helper
+          /usr/bin/python3 "$H/guardian.py" setup --from-app "$H" --app /Applications/Guardian.app --autopilot off
+          ls ~/Library/LaunchAgents/
+          for i in $(seq 1 45); do [ -f ~/Library/Logs/guardian/state.json ] && break; sleep 2; done
+          test -f ~/Library/Logs/guardian/state.json && echo "helper is running and writing its state"
+          launchctl print gui/$(id -u)/local.guardian | grep -E "state =|pid =" || true
+          # the login item opens the menu bar app; it must start and stay up
+          open /Applications/Guardian.app || true
+          sleep 8
+          pgrep -lx Guardian && echo "menu bar app is running"
+      - name: Check-up
+        run: /usr/bin/python3 ~/"Library/Application Support/Guardian/code/guardian.py" doctor || true
+      - name: The shield's menu offers what a tester needs
+        run: |
+          set -euo pipefail
+          python3 - <<'EOF'
+          import json, os
+          st = json.load(open(os.path.expanduser("~/Library/Logs/guardian/state.json")))
+          ids = [e["id"] for e in st.get("menu_extra", [])]
+          print("version:", st.get("version"), " menu items:", ids)
+          for need in ("feedback", "turn_off", "uninstall_app"):
+              assert need in ids, f"menu is missing {need}"
+          EOF
+      - name: Send feedback (marked as an automated test)
+        run: |
+          set -euo pipefail
+          cd ~/"Library/Application Support/Guardian/code"
+          /usr/bin/python3 - <<EOF
+          import guardian as g
+          cfg = g.load_config()
+          p = {"install": g.install_id(), "version": g.VERSION, "contact": None,
+               "note": "AUTOMATED INSTALL TEST on GitHub's ${{ matrix.os }} Mac. Safe to delete.",
+               "health": g.health_payload(cfg)}
+          ok, msg = g.beta_post(cfg, "/v1/feedback", p)
+          print("feedback:", ok, msg, "| Mac code", g.install_id()[:8])
+          assert ok, msg
+          ok, msg = g.beta_post(cfg, "/v1/checkin", g.health_payload(cfg))
+          print("daily summary:", ok, msg)
+          assert ok, msg
+          EOF
+      - name: Uninstall from the menu
+        run: |
+          set -euo pipefail
+          d=~/.config/guardian/requests; mkdir -p "$d"
+          n="$(date +%s)000-uninstall_app.json"
+          printf '{"action":"uninstall_app","ts":%s}' "$(date +%s)" > "$d/.$n.tmp" && mv "$d/.$n.tmp" "$d/$n"
+          for i in $(seq 1 60); do [ ! -e /Applications/Guardian.app ] && break; sleep 2; done
+          sleep 3
+          fail=0
+          for p in /Applications/Guardian.app ~/Library/LaunchAgents/local.guardian.plist ~/Library/LaunchAgents/local.guardian.menu.plist \
+                   ~/"Library/Application Support/Guardian" ~/.config/guardian ~/Library/Logs/guardian; do
+            if [ -e "$p" ]; then echo "STILL THERE: $p"; fail=1; else echo "gone: $p"; fi
+          done
+          ls ~/.Trash | grep -i guardian && echo "the app is in the Trash"
+          pgrep -lx Guardian && { echo "menu bar app still running"; fail=1; } || echo "menu bar app quit"
+          launchctl print gui/$(id -u)/local.guardian >/dev/null 2>&1 && { echo "helper still loaded"; fail=1; } || echo "helper unloaded"
+          exit $fail
+
+  update:
+    name: Update from an older release (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Install the older release and set it up
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.update_from }}"
+          url=$(gh api repos/${{ github.repository }}/releases/tags/$tag --jq '.assets[] | select(.name=="Guardian.dmg") | .browser_download_url')
+          curl -fsSL -o /tmp/old.dmg "$url"
+          hdiutil attach -nobrowse -mountpoint /tmp/gmnt /tmp/old.dmg >/dev/null
+          ditto /tmp/gmnt/Guardian.app /Applications/Guardian.app
+          hdiutil detach /tmp/gmnt >/dev/null
+          H=/Applications/Guardian.app/Contents/Resources/helper
+          /usr/bin/python3 "$H/guardian.py" setup --from-app "$H" --app /Applications/Guardian.app --autopilot off
+          for i in $(seq 1 45); do [ -f ~/Library/Logs/guardian/state.json ] && break; sleep 2; done
+          echo "installed: $(cat ~/'Library/Application Support/Guardian/code/VERSION')"
+      - name: Click "Update Guardian"
+        run: |
+          set -euo pipefail
+          want=$(gh api repos/${{ github.repository }}/releases/latest --jq .tag_name); want=${want#v}
+          d=~/.config/guardian/requests; mkdir -p "$d"
+          n="$(date +%s)000-update.json"
+          printf '{"action":"update","ts":%s}' "$(date +%s)" > "$d/.$n.tmp" && mv "$d/.$n.tmp" "$d/$n"
+          for i in $(seq 1 90); do
+            v=$(defaults read /Applications/Guardian.app/Contents/Info CFBundleShortVersionString 2>/dev/null || true)
+            c=$(cat ~/"Library/Application Support/Guardian/code/VERSION" 2>/dev/null || true)
+            [ "$v" = "$want" ] && [ "$c" = "$want" ] && break
+            sleep 4
+          done
+          echo "app now: $v  helper code now: $c  (wanted $want)"
+          grep -h '"kind": "update\|app_update\|setup' ~/Library/Logs/guardian/events.jsonl | tail -8 || true
+          spctl -a -vv /Applications/Guardian.app 2>&1 | grep source=
+          pgrep -lx Guardian || echo "menu bar app not running"
+          ls ~/"Library/Application Support/Guardian/" || true
+          [ "$v" = "$want" ] && [ "$c" = "$want" ]
