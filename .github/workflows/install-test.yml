@@ -9,7 +9,7 @@ on:
     inputs:
       update_from:
         description: "Older release to install before clicking Update"
-        default: "v1.4.0"
+        default: "v1.4.1"
 
 permissions:
   contents: read
@@ -61,8 +61,6 @@ jobs:
           # the login item opens the menu bar app; it must start and stay up without a window in the way
           ( open -g /Applications/Guardian.app & ) ; sleep 10
           pgrep -lx Guardian && echo "menu bar app is running" || echo "MENU BAR APP NOT RUNNING"
-          # a window the app put up (a modal alert) shows as a second window of the app
-          osascript -e 'tell application "System Events" to get name of every window of process "Guardian"' 2>&1 || true
       - name: Check-up
         run: /usr/bin/python3 ~/"Library/Application Support/Guardian/code/guardian.py" doctor || true
       - name: The shield's menu offers what a tester needs
@@ -135,14 +133,19 @@ jobs:
         run: |
           set -euo pipefail
           want=$(gh api repos/${{ github.repository }}/releases/latest --jq .tag_name); want=${want#v}
+          echo "GitHub API allowance left for this Mac's address, without an account:"
+          curl -s https://api.github.com/rate_limit | python3 -c "import json,sys; print(json.load(sys.stdin)['rate'])" || true
           d=~/.config/guardian/requests; mkdir -p "$d"
-          n="$(date +%s)000-update.json"
-          printf '{"action":"update","ts":%s}' "$(date +%s)" > "$d/.$n.tmp" && mv "$d/.$n.tmp" "$d/$n"
-          for i in $(seq 1 60); do
-            v=$(defaults read /Applications/Guardian.app/Contents/Info CFBundleShortVersionString 2>/dev/null || true)
-            c=$(cat ~/"Library/Application Support/Guardian/code/VERSION" 2>/dev/null || true)
-            [ "$v" = "$want" ] && [ "$c" = "$want" ] && break
-            sleep 4
+          for attempt in 1 2 3; do       # a click, as the shield makes it; again if GitHub refused
+            n="$(date +%s)000-update.json"
+            printf '{"action":"update","ts":%s}' "$(date +%s)" > "$d/.$n.tmp" && mv "$d/.$n.tmp" "$d/$n"
+            for i in $(seq 1 40); do
+              v=$(defaults read /Applications/Guardian.app/Contents/Info CFBundleShortVersionString 2>/dev/null || true)
+              c=$(cat ~/"Library/Application Support/Guardian/code/VERSION" 2>/dev/null || true)
+              [ "$v" = "$want" ] && [ "$c" = "$want" ] && break 2
+              sleep 4
+            done
+            echo "attempt $attempt: not updated yet"
           done
           echo "app now: $v  helper code now: $c  (wanted $want)"
           echo "--- requests waiting:"; ls -la "$d" || true
@@ -153,4 +156,7 @@ jobs:
           spctl -a -vv /Applications/Guardian.app 2>&1 | grep source=
           pgrep -lx Guardian || echo "menu bar app not running"
           ls ~/"Library/Application Support/Guardian/" || true
+          prev=~/"Library/Application Support/Guardian/previous/Guardian.app"
+          [ -d "$prev" ] && echo "previous version kept for going back: $(defaults read "$prev/Contents/Info" CFBundleShortVersionString)" \
+            || echo "no previous version kept (an updater from before 1.4.1 deletes it)"
           [ "$v" = "$want" ] && [ "$c" = "$want" ]

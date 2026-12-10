@@ -44,7 +44,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -5785,9 +5785,31 @@ def is_app_install(repo: Path = None) -> bool:
     return not (repo / ".git").exists() and (repo / "VERSION").is_file()
 
 
-def release_check(timeout: int = 20, fetch=None) -> dict:
+def _latest_release_by_page(timeout: int = 20, resolve=None) -> dict:
+    """The newest release from the public page github.com/<repo>/releases/latest, which redirects
+    to .../releases/tag/<tag>. Used when GitHub's API refuses: it allows 60 requests an hour per
+    internet address without an account, and a shared office, school or cloud address runs out."""
+    page = f"https://github.com/{GITHUB_REPO}/releases/latest"
+    if resolve is None:
+        import urllib.request
+
+        def resolve(u):
+            req = urllib.request.Request(u, method="HEAD", headers={"User-Agent": "guardian"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.geturl()
+    final = resolve(page)
+    m = re.search(r"/releases/tag/([^/?#]+)$", final or "")
+    if not m:                                   # no release yet: the page goes to the release list
+        return {"tag_name": "", "assets": [], "html_url": final}
+    tag = m.group(1)
+    return {"tag_name": tag, "html_url": final, "assets": [
+        {"name": "Guardian.dmg", "browser_download_url": f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/Guardian.dmg"}]}
+
+
+def release_check(timeout: int = 20, fetch=None, resolve=None) -> dict:
     """For a downloaded app: is a newer release published? One request to GitHub's public API
-    (no account, nothing about this Mac is sent beyond the request itself)."""
+    (no account, nothing about this Mac is sent beyond the request itself); if the API refuses,
+    the public release page instead."""
     out = {"behind": None, "ahead": 0, "remote": None, "fetched": False, "error": None, "url": None}
     url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
     try:
@@ -5806,8 +5828,19 @@ def release_check(timeout: int = 20, fetch=None) -> dict:
     except Exception as e:
         if getattr(e, "code", None) == 404:         # the repository has no release yet: nothing newer
             out.update(fetched=True, behind=0, remote=None)
-        else:
-            out["error"] = f"could not reach GitHub ({type(e).__name__})"
+            return out
+        if fetch is not None and resolve is None:     # a stand-in API was given: never touch the real page
+            def resolve(u):
+                raise OSError("no stand-in for the release page")
+        try:
+            data = _latest_release_by_page(timeout, resolve)
+        except Exception as e2:
+            out["error"] = f"could not reach GitHub ({type(e).__name__}, then {type(e2).__name__})"
+            return out
+        tag = str(data.get("tag_name") or "")
+        out.update(fetched=True, remote=tag or None, url=data.get("html_url"), dmg=data["assets"][0]["browser_download_url"]
+                   if data.get("assets") else None, behind=1 if tag and version_tuple(tag) > version_tuple(VERSION) else 0,
+                   via="page")
     return out
 
 

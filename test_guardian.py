@@ -4308,6 +4308,23 @@ class AppUpdateTests(unittest.TestCase):
         self.assertEqual(g.app_team(self.app, run=lambda c: (0, "Identifier=x\nTeamIdentifier=ABCDE12345\n")), "ABCDE12345")
         self.assertEqual(g.app_team(self.app, run=lambda c: (0, "TeamIdentifier=not set\n")), "")
 
+    def test_when_githubs_api_refuses_the_release_page_answers(self):
+        class Limited(Exception):
+            code = 403
+
+        def refuse(url):
+            raise Limited()
+        chk = g.release_check(fetch=refuse,
+                              resolve=lambda u: "https://github.com/x/y/releases/tag/v9.9.9")
+        self.assertEqual((chk["behind"], chk["remote"], chk["error"]), (1, "v9.9.9", None))
+        self.assertTrue(chk["dmg"].endswith("/releases/download/v9.9.9/Guardian.dmg"))
+        none_yet = g.release_check(fetch=refuse, resolve=lambda u: "https://github.com/x/y/releases")
+        self.assertEqual(none_yet["behind"], 0)
+
+        def offline(u):
+            raise OSError("no network")
+        self.assertIn("could not reach GitHub", g.release_check(fetch=refuse, resolve=offline)["error"])
+
     def test_the_release_check_finds_the_disk_image(self):
         data = {"tag_name": "v9.9.9", "html_url": "https://github.com/x/releases/tag/v9.9.9",
                 "assets": [{"name": "notes.txt", "browser_download_url": "a"},

@@ -5,6 +5,18 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## 1.4.2 (2026-12-10): found by installing the download on clean Macs
+
+- **Apple's tools.** A Mac whose Xcode has another name (Xcode-beta, Xcode_16.4) was told to
+  install Apple's Command Line Tools although they work. Guardian now asks macOS which
+  developer folder is selected.
+- **Update check.** When GitHub's API refuses (it allows 60 requests an hour per internet
+  address without an account, which a shared address can use up), the check reads the public
+  release page instead.
+- **Install test.** A workflow downloads the published Guardian.dmg on clean Apple silicon and
+  Intel Macs, checks Apple accepts it, sets it up, sends feedback, uninstalls from the menu, and
+  separately updates from an older release.
+
 ## 1.4.1 (2026-12-10): beta readiness
 
 From three independent reviews before the first outside testers.
