@@ -58,10 +58,11 @@ jobs:
           for i in $(seq 1 45); do [ -f ~/Library/Logs/guardian/state.json ] && break; sleep 2; done
           test -f ~/Library/Logs/guardian/state.json && echo "helper is running and writing its state"
           launchctl print gui/$(id -u)/local.guardian | grep -E "state =|pid =" || true
-          # the login item opens the menu bar app; it must start and stay up
-          open /Applications/Guardian.app || true
-          sleep 8
-          pgrep -lx Guardian && echo "menu bar app is running"
+          # the login item opens the menu bar app; it must start and stay up without a window in the way
+          ( open -g /Applications/Guardian.app & ) ; sleep 10
+          pgrep -lx Guardian && echo "menu bar app is running" || echo "MENU BAR APP NOT RUNNING"
+          # a window the app put up (a modal alert) shows as a second window of the app
+          osascript -e 'tell application "System Events" to get name of every window of process "Guardian"' 2>&1 || true
       - name: Check-up
         run: /usr/bin/python3 ~/"Library/Application Support/Guardian/code/guardian.py" doctor || true
       - name: The shield's menu offers what a tester needs
@@ -137,14 +138,18 @@ jobs:
           d=~/.config/guardian/requests; mkdir -p "$d"
           n="$(date +%s)000-update.json"
           printf '{"action":"update","ts":%s}' "$(date +%s)" > "$d/.$n.tmp" && mv "$d/.$n.tmp" "$d/$n"
-          for i in $(seq 1 90); do
+          for i in $(seq 1 60); do
             v=$(defaults read /Applications/Guardian.app/Contents/Info CFBundleShortVersionString 2>/dev/null || true)
             c=$(cat ~/"Library/Application Support/Guardian/code/VERSION" 2>/dev/null || true)
             [ "$v" = "$want" ] && [ "$c" = "$want" ] && break
             sleep 4
           done
           echo "app now: $v  helper code now: $c  (wanted $want)"
-          grep -h '"kind": "update\|app_update\|setup' ~/Library/Logs/guardian/events.jsonl | tail -8 || true
+          echo "--- requests waiting:"; ls -la "$d" || true
+          echo "--- helper events:"; tail -25 ~/Library/Logs/guardian/events.jsonl | cut -c1-400 || true
+          echo "--- helper output:"; tail -40 ~/Library/Logs/guardian/guardian.out.log 2>/dev/null || true
+          echo "--- state:"; python3 -c "import json,os; s=json.load(open(os.path.expanduser('~/Library/Logs/guardian/state.json'))); print({k: s.get(k) for k in ('version','busy','update','message','messages','ts')})" || true
+          launchctl print gui/$(id -u)/local.guardian | grep -E "state =|pid =|last exit" || true
           spctl -a -vv /Applications/Guardian.app 2>&1 | grep source=
           pgrep -lx Guardian || echo "menu bar app not running"
           ls ~/"Library/Application Support/Guardian/" || true

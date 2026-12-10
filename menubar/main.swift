@@ -809,6 +809,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.terminate(nil)
     }
 
+    /// Is the Python that /usr/bin/python3 hands over to installed? It lives in the developer folder
+    /// macOS has selected: Command Line Tools, or Xcode under whatever name it was given ("Xcode-beta",
+    /// "Xcode_16.4"). Checking only the two usual paths sent Macs with a renamed Xcode to the
+    /// "install Apple's tools" window although everything was there.
+    func developerPythonExists() -> Bool {
+        var dirs = ["/Library/Developer/CommandLineTools", "/Applications/Xcode.app/Contents/Developer"]
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+        p.arguments = ["-p"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = Pipe()
+        if (try? p.run()) != nil {
+            p.waitUntilExit()
+            let path = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if p.terminationStatus == 0 && !path.isEmpty { dirs.insert(path, at: 0) }
+        }
+        return dirs.contains { fm.fileExists(atPath: $0 + "/usr/bin/python3") }
+    }
+
     func setUpFromBundleIfNeeded() {
         guard let res = Bundle.main.resourceURL else { return }
         let helperDir = res.appendingPathComponent("helper", isDirectory: true)
@@ -834,8 +855,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // Apple's Command Line Tools hold the Python the helper runs on. Without them, say so and
         // let macOS offer the free download, instead of a helper that silently never starts.
-        if !fm.fileExists(atPath: "/Library/Developer/CommandLineTools/usr/bin/python3")
-            && !fm.fileExists(atPath: "/Applications/Xcode.app/Contents/Developer/usr/bin/python3") {
+        if !developerPythonExists() {
             missingTools = true
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
