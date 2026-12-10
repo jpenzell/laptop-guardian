@@ -3662,6 +3662,39 @@ class ClicksActTests(unittest.TestCase):
         if self.menu["background"].thread:
             self.menu["background"].thread.join(10)
 
+    def test_adding_the_chrome_extension_is_one_click_and_a_window_of_steps(self):
+        saved = (g.chrome_installed, g.HELPER_STARTED, dict(g.LINK))
+        try:
+            g.chrome_installed = lambda: True
+            g.HELPER_STARTED = g.time.time() - 3600
+            g.LINK["seen"] = 0.0
+            ids = [e["id"] for e in g.menu_extra(self.cfg)]
+            self.assertIn("chrome_ext_add", ids, "Chrome is here and the extension has never asked")
+            g.LINK["seen"] = g.time.time() - 30
+            self.assertNotIn("chrome_ext_add", [e["id"] for e in g.menu_extra(self.cfg)], "it is talking to Guardian")
+            g.LINK["seen"] = 0.0
+            g.HELPER_STARTED = g.time.time() - 60
+            self.assertNotIn("chrome_ext_add", [e["id"] for e in g.menu_extra(self.cfg)],
+                             "just started: give the extension time to ask")
+            g.HELPER_STARTED = g.time.time() - 3600
+            g.chrome_installed = lambda: False
+            self.assertNotIn("chrome_ext_add", [e["id"] for e in g.menu_extra(self.cfg)], "no Chrome, no entry")
+            ran, scripts, steps = [], [], []
+            self.menu.update(run=lambda cmd, inp=None: ran.append((cmd, inp)) or True,
+                             osascript=lambda sc: scripts.append(sc) or True, show_steps=steps.append)
+            self.click("chrome_ext_add")
+            folder = str(g.Path(g.__file__).resolve().parent / "chrome-extension")
+            self.assertEqual(ran[0], (["pbcopy"], folder), "the folder's location is on the clipboard")
+            self.assertEqual(ran[1], (["open", "-R", folder], None), "Finder shows the folder")
+            self.assertIn('{URL:"chrome://extensions"}', scripts[0])
+            self.assertIn("Developer mode", steps[0])
+            self.assertIn("Load unpacked", steps[0])
+            self.assertIsNone(self.menu["background"].thread, "the steps window does not hold up other jobs")
+        finally:
+            g.chrome_installed, g.HELPER_STARTED = saved[0], saved[1]
+            g.LINK.clear()
+            g.LINK.update(saved[2])
+
     def test_folder_access_is_three_buttons(self):
         self.click("access_help")
         spec = json.loads((self.tmp / "access.json").read_text())

@@ -27,6 +27,14 @@ of the screen as a small shield.
 
 A shield appears in the menu bar. Click it any time to see how your Mac is doing.
 
+**Optional, if you use Chrome:** Guardian's Chrome extension puts tabs you are done with to
+sleep, which helps a lot on a Mac with 8 GB of memory. About ten minutes after you install
+Guardian, the shield's menu offers **This Mac's Guardian → Add the Chrome extension…**. It
+opens Chrome's Extensions page, the extension's folder and a window with the three steps
+(turn on Developer mode, click Load unpacked, pick the folder). Guardian keeps it up to date
+after that. Chrome calls it a developer extension because it is not in the Chrome Web Store
+during the beta.
+
 Guardian works on macOS 12 or newer, on both Apple silicon and Intel Macs.
 
 ## What it does to your Mac
@@ -61,7 +69,8 @@ All of these are in the shield's menu:
   Open Guardian from Applications to turn it back on.
 - **This Mac's Guardian → Uninstall Guardian…**: removes Guardian and everything it keeps on
   your Mac, and puts the app in the Trash. Your own files are untouched. If Guardian ever moved
-  folders to a drive, a dated copy of the list of them is saved in your Documents folder.
+  folders to a drive, a dated copy of the list of them is saved in your Documents folder. If you
+  added the Chrome extension, remove it on Chrome's Extensions page (chrome://extensions).
 
 If an update ever leaves the shield saying Guardian isn't running, choose **Go back to the
 previous version…** in its menu. That puts back the version you had before.

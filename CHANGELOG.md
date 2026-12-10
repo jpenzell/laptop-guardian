@@ -5,6 +5,15 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## 1.4.3 (2026-12-10): adding the Chrome extension from the menu
+
+- **Add the Chrome extension…** appears under This Mac's Guardian when Chrome is installed and
+  the extension has not been heard from in ten minutes. One click opens Chrome's Extensions
+  page, shows the extension's folder in Finder, puts its location on the clipboard, and opens a
+  window with the three steps. The window is its own process, so it never holds up Guardian's
+  other jobs. Downloaded copies had no documented way to add the extension before.
+- The uninstall confirmation and the tester guide say to remove the extension from Chrome too.
+
 ## 1.4.2 (2026-12-10): found by installing the download on clean Macs
 
 - **Apple's tools.** A Mac whose Xcode has another name (Xcode-beta, Xcode_16.4) was told to

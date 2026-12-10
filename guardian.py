@@ -44,7 +44,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -1675,6 +1675,18 @@ def ask_dialog(text: str, buttons: list, default: str, timeout: int = 120) -> st
     if r.returncode != 0:        # a dialog that cannot be shown must be visible in the diary
         log_event("error", error=(r.stderr or "osascript failed").strip()[:200], job="dialog")
     return parse_dialog(r.stdout)
+
+
+def show_steps_detached(text: str, timeout: int = 900):
+    """A dialog with one Done button that stays up while someone follows it, without waiting for it."""
+    esc = lambda s: s.replace("\\", "/").replace('"', "'")
+    script = (f'display dialog "{esc(text)}" with title "Guardian" buttons {{"Done"}} default button "Done" '
+              f'giving up after {int(timeout)}')
+    try:
+        subprocess.Popen(["osascript", "-e", "tell me to activate", "-e", script], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        log_event("error", error=repr(e), job="dialog")
 
 
 def bundle_path(comm: str):
@@ -3808,6 +3820,30 @@ def bundled_extension_version():
 
 
 SELF_UPDATING = (0, 3, 3)     # from this version the extension reloads itself when told of a newer copy
+HELPER_STARTED = time.time()
+
+
+def chrome_installed() -> bool:
+    return any(p.is_dir() for p in (Path("/Applications/Google Chrome.app"), HOME / "Applications" / "Google Chrome.app"))
+
+
+def extension_missing(now: float = None) -> bool:
+    """Chrome is on this Mac, the extension folder is here, and in ten minutes of running the
+    helper has not heard from the extension: it is not added (or is turned off)."""
+    now = now or time.time()
+    if not chrome_installed() or not bundled_extension_version():
+        return False
+    return now - HELPER_STARTED >= 600 and now - LINK["seen"] > 600
+
+
+EXTENSION_STEPS = (
+    "Add Guardian to Chrome (about a minute):\n\n"
+    "1. On Chrome's Extensions page, which just opened, turn on Developer mode (top right).\n\n"
+    "2. Click Load unpacked. In the window that opens, press Command-Shift-G, then Command-V to paste the "
+    "folder's location (it is on your clipboard), press Return, and click Select.\n"
+    "   Or drag the chrome-extension folder from the Finder window onto the Extensions page.\n\n"
+    "3. Guardian for Chrome appears on the page. Guardian notices it within a minute and keeps it up to date.\n\n"
+    "It puts tabs you are done with to sleep. Turn it off on the same page any time.")
 
 
 def extension_stale(now: float = None):
@@ -4214,6 +4250,8 @@ def menu_extra(cfg: dict) -> list:
                      "in their settings is changed. Quit and reopen those apps afterwards.")},
         {"id": "doctor", "label": "Run a check-up", "args": {}},
     ] + ([
+        {"id": "chrome_ext_add", "label": "Add the Chrome extension\u2026", "args": {}},
+    ] if extension_missing() else []) + ([
         {"id": "turn_off", "label": "Turn Guardian off\u2026", "args": {}, "confirm": TURN_OFF_TEXT},
         {"id": "uninstall_app", "label": "Uninstall Guardian\u2026", "args": {}, "confirm": UNINSTALL_TEXT},
     ] if is_app_install() else []) + ([
@@ -4554,6 +4592,25 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
             ["osascript", "-e", s], capture_output=True, text=True, timeout=20).returncode == 0))(script)
         say("Chrome's extensions page is open. Find Guardian for Chrome and click its round arrow." if opened else
             "Chrome did not open the page. Type chrome://extensions into its address bar.", ok=bool(opened))
+    elif action == "chrome_ext_add":
+        folder = Path(__file__).resolve().parent / "chrome-extension"
+        if not (folder / "manifest.json").is_file():
+            say("This copy of Guardian has no Chrome extension folder.", ok=False)
+            return False
+        run = menu.get("run") or (lambda cmd, inp=None: subprocess.run(
+            cmd, input=inp, capture_output=True, text=True, timeout=20).returncode == 0)
+        run(["pbcopy"], str(folder))                  # for Load unpacked: Command-Shift-G, Command-V
+        run(["open", "-R", str(folder)])              # Finder, with the folder selected (it can be dragged)
+        script = ('tell application "Google Chrome"\nactivate\nif (count of windows) = 0 then make new window\n'
+                  'tell front window to make new tab with properties {URL:"chrome://extensions"}\nend tell')
+        opened = (menu.get("osascript") or (lambda s: subprocess.run(
+            ["osascript", "-e", s], capture_output=True, text=True, timeout=20).returncode == 0))(script)
+        steps = EXTENSION_STEPS if opened else EXTENSION_STEPS.replace(
+            "which just opened", "(type chrome://extensions into Chrome's address bar)")
+        log_event("menu_chrome_ext_add", opened=bool(opened))
+        # its own process: a window someone reads for minutes must not hold up Guardian's other jobs
+        (menu.get("show_steps") or show_steps_detached)(steps)
+        say("Chrome's Extensions page and the extension's folder are open; the steps are in a window.")
     elif action == "reclaim":
         def job():
             import scratch
@@ -6847,7 +6904,8 @@ TURN_OFF_TEXT = ("Guardian stops completely: no watching, no notifications, noth
 UNINSTALL_TEXT = ("Guardian removes itself from this Mac: its helper, its login items, its settings and its diary, "
                   "and any connection to Claude or ChatGPT it added. The app goes to the Trash. Nothing of yours is "
                   "deleted. If Guardian moved folders to a drive, a dated copy of the list of them is saved in your "
-                  "Documents folder first; the folders themselves stay on the drive.")
+                  "Documents folder first; the folders themselves stay on the drive. If you added Guardian's Chrome "
+                  "extension, remove it on Chrome's Extensions page afterwards.")
 
 
 def keep_archive_record():

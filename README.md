@@ -694,8 +694,10 @@ left it, however long you had been reading it; the extension now also remembers 
 last saw each tab in front. Sleeping a tab reloads it when you come back, so text typed
 into a form and not submitted is lost; pin a tab, or add its site to the list, to keep it.
 
-Load it: chrome://extensions, turn on Developer mode, "Load unpacked", pick the
-`chrome-extension` folder. Chrome only loads new files when the round arrow on that card is
+Load it: the shield's **This Mac's Guardian → Add the Chrome extension…** walks you through it
+(it appears when Chrome is installed and the extension has not been heard from). By hand:
+chrome://extensions, turn on Developer mode, "Load unpacked", pick the `chrome-extension`
+folder (for a downloaded copy, `~/Library/Application Support/Guardian/code/chrome-extension`). Chrome only loads new files when the round arrow on that card is
 clicked, and nobody remembers to: on the first real Mac, Chrome ran a day-old copy through
 three updates. So from 0.3.2 the extension says which version it is when it asks, and from
 0.3.3 Guardian answers with the version in its folder and the extension reloads itself when
