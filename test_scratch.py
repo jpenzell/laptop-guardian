@@ -122,10 +122,23 @@ class ScratchTests(unittest.TestCase):
         scratch.reclaim("safe-old", self.home, dry_run=False)
         self.assertFalse((self.home / "Library/Logs/old.log").exists())
         self.assertTrue((self.home / "Library/Logs/fresh.log").exists())
-        self.assertFalse((self.home / ".Trash/old-thing").exists())
+        self.assertTrue((self.home / ".Trash/old-thing").exists(),
+                        "an old file put in the Trash just now is not deleted: the Trash goes by when it was moved")
         self.assertFalse((self.home / "Library/Logs/Claude/mcp-server-old.log").exists(), "old file inside a fresh folder")
         self.assertTrue((self.home / "Library/Logs/Claude/mcp.log").exists())
         self.assertTrue((self.home / "Library/Logs/Claude").is_dir(), "log folders are left for the app")
+
+    def test_the_trash_is_emptied_only_a_month_after_things_went_in(self):
+        real = scratch.time.time
+        try:
+            scratch.time.time = lambda: real() + 29 * 86400
+            scratch.reclaim("safe-old", self.home, dry_run=False)
+            self.assertTrue((self.home / ".Trash/old-thing").exists(), "29 days after it was trashed")
+            scratch.time.time = lambda: real() + 31 * 86400
+            scratch.reclaim("safe-old", self.home, dry_run=False)
+            self.assertFalse((self.home / ".Trash/old-thing").exists(), "31 days after it was trashed")
+        finally:
+            scratch.time.time = real
 
     def test_cowork_and_ai_app_data_are_report_tier_and_untouched(self):
         rows = self.rows()

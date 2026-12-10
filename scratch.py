@@ -10,6 +10,7 @@ Tiers
   safe      rebuildable caches. Deleting them costs a slower first launch, nothing else.
             Reclaimed automatically in act mode when disk drops below the floor.
   safe-old  logs, snapshots, trash: delete only entries older than N days
+            ("older-moved:N", the Trash, also counts the time an entry was moved there)
             ("older:N" judges top-level entries, "older-files:N" judges every file
             and leaves the folders in place, which is what app log folders need).
   review    your data or expensive-to-rebuild binaries (session transcripts, iOS
@@ -125,7 +126,7 @@ LOCATIONS = [
      ["Library/Caches"],
      "report", "everything under ~/Library/Caches not named above", None, None),
     ("Logs", ["Library/Logs"], "safe-old", "log files older than 30 days (folders stay)", "older-files:30", None),
-    ("Trash", [".Trash"], "safe-old", "items in the Trash older than 30 days", "older:30", None),
+    ("Trash", [".Trash"], "safe-old", "items put in the Trash more than 30 days ago", "older-moved:30", None),
     ("Downloads", ["Downloads"], "report", "yours to sort; often the biggest folder", None, None),
     ("Documents", ["Documents"], "report", "your documents", None, None),
     ("Desktop", ["Desktop"], "report", "files on the Desktop", None, None),
@@ -482,9 +483,13 @@ def reclaimable_mb(rows: list, tiers=("safe", "safe-old"), running: set = frozen
     return sum(r["mb"] for r in rows if r["tier"] in tiers and not blocked_by(r, running))
 
 
-def _older_than(path: Path, days: int) -> bool:
+def _older_than(path: Path, days: int, moved: bool = False) -> bool:
+    """moved=True (the Trash): old by both clocks. Moving a file into the Trash keeps its modified
+    time but sets its change time, so a two-year-old photo trashed today counts as new."""
     try:
-        return path.lstat().st_mtime < time.time() - days * 86400
+        st = path.lstat()
+        when = max(st.st_mtime, st.st_ctime) if moved else st.st_mtime
+        return when < time.time() - days * 86400
     except OSError:
         return False
 
@@ -550,13 +555,14 @@ def reclaim(tier: str, home: Path = None, dry_run: bool = True, running: set = f
                 freed_kb += kb
                 n += cnt
                 continue
-            days = int(method.split(":")[1]) if method.startswith("older:") else None
+            days = int(method.split(":")[1]) if method.startswith(("older:", "older-moved:")) else None
+            moved = method.startswith("older-moved:")
             try:
                 entries = list(p.iterdir())
             except OSError:
                 continue
             for e in entries:
-                if days is not None and not _older_than(e, days):
+                if days is not None and not _older_than(e, days, moved):
                     continue
                 freed_kb += _delete_entry(e, dry_run)
                 n += 1
