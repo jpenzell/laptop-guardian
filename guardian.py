@@ -4597,8 +4597,13 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
         if not (folder / "manifest.json").is_file():
             say("This copy of Guardian has no Chrome extension folder.", ok=False)
             return False
-        run = menu.get("run") or (lambda cmd, inp=None: subprocess.run(
-            cmd, input=inp, capture_output=True, text=True, timeout=20).returncode == 0)
+        def run(cmd, inp=None):
+            try:
+                return (menu.get("run") or (lambda c, i=None: subprocess.run(
+                    c, input=i, capture_output=True, text=True, timeout=30).returncode == 0))(cmd, inp)
+            except Exception as e:    # Chrome slow to start, say: carry on with the rest
+                log_event("error", error=type(e).__name__, job="chrome_ext_add")
+                return False
         run(["pbcopy"], str(folder))                  # for Load unpacked: Command-Shift-G, Command-V
         run(["open", "-R", str(folder)])              # Finder, with the folder selected (it can be dragged)
         # Handing Chrome the address needs no permission; scripting Chrome makes macOS ask first.
@@ -4606,8 +4611,11 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
         if not opened:
             script = ('tell application "Google Chrome"\nactivate\nif (count of windows) = 0 then make new window\n'
                       'tell front window to make new tab with properties {URL:"chrome://extensions"}\nend tell')
-            opened = (menu.get("osascript") or (lambda s: subprocess.run(
-                ["osascript", "-e", s], capture_output=True, text=True, timeout=20).returncode == 0))(script)
+            try:
+                opened = (menu.get("osascript") or (lambda s: subprocess.run(
+                    ["osascript", "-e", s], capture_output=True, text=True, timeout=30).returncode == 0))(script)
+            except Exception:
+                opened = False
         steps = EXTENSION_STEPS if opened else EXTENSION_STEPS.replace(
             "which just opened", "(type chrome://extensions into Chrome's address bar)")
         log_event("menu_chrome_ext_add", opened=bool(opened))

@@ -3689,7 +3689,11 @@ class ClicksActTests(unittest.TestCase):
             self.assertEqual(ran[2], (["open", "-a", "Google Chrome", "chrome://extensions"], None),
                              "Chrome is handed the address: no permission prompt")
             self.assertEqual(scripts, [], "AppleScript only if that failed")
-            self.menu["run"] = lambda cmd, inp=None: cmd[:2] != ["open", "-a"]
+            def slow_chrome(cmd, inp=None):
+                if cmd[:2] == ["open", "-a"]:
+                    raise g.subprocess.TimeoutExpired(cmd, 30)
+                return True
+            self.menu["run"] = slow_chrome
             self.click("chrome_ext_add")
             self.assertIn('{URL:"chrome://extensions"}', scripts[0])
             self.assertIn("Developer mode", steps[0])

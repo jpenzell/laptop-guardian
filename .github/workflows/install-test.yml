@@ -10,6 +10,9 @@ on:
       update_from:
         description: "Older release to install before clicking Update"
         default: "v1.4.1"
+      only:
+        description: "Run one job only: fresh, update or extension (empty: all)"
+        default: ""
 
 permissions:
   contents: read
@@ -17,6 +20,7 @@ permissions:
 jobs:
   fresh:
     name: Fresh install (${{ matrix.os }})
+    if: inputs.only == '' || inputs.only == 'fresh'
     strategy:
       fail-fast: false
       matrix:
@@ -111,6 +115,7 @@ jobs:
 
   update:
     name: Update from an older release (macos-15)
+    if: inputs.only == '' || inputs.only == 'update'
     runs-on: macos-15
     timeout-minutes: 25
     env:
@@ -173,6 +178,7 @@ jobs:
 
   extension:
     name: Add the Chrome extension (macos-15)
+    if: inputs.only == '' || inputs.only == 'extension'
     runs-on: macos-15
     timeout-minutes: 15
     steps:
@@ -189,12 +195,16 @@ jobs:
           d=~/.config/guardian/requests; mkdir -p "$d"
           n="$(date +%s)000-chrome_ext_add.json"
           printf '{"action":"chrome_ext_add","ts":%s}' "$(date +%s)" > "$d/.$n.tmp" && mv "$d/.$n.tmp" "$d/$n"
-          sleep 20
+          for i in $(seq 1 45); do grep -q 'menu_chrome_ext_add' ~/Library/Logs/guardian/events.jsonl && break; sleep 2; done
+          sleep 5
           echo "--- clipboard: $(pbpaste)"
           echo "--- expected:  $PWD/chrome-extension"
-          grep -h 'chrome_ext_add' ~/Library/Logs/guardian/events.jsonl | tail -3
-          osascript -e 'tell application "Google Chrome" to get URL of active tab of front window' 2>&1 || true
-          screencapture -x "$RUNNER_TEMP/extension.png"
+          grep -h 'chrome_ext_add' ~/Library/Logs/guardian/events.jsonl | tail -4 || true
+          pgrep -lx "Google Chrome" && echo "Chrome is open" || echo "CHROME NOT OPEN"
+          perl -e 'alarm 20; exec @ARGV' osascript -e 'tell application "Google Chrome" to get URL of every tab of every window' 2>&1 || true
+          perl -e 'alarm 20; exec @ARGV' osascript -e 'tell application "System Events" to get name of every window of every process whose name is "osascript"' 2>&1 || true
+          perl -e 'alarm 20; exec @ARGV' screencapture -x "$RUNNER_TEMP/extension.png" || true
+          grep -q '"menu_chrome_ext_add".*"opened": true' ~/Library/Logs/guardian/events.jsonl
           [ "$(pbpaste)" = "$PWD/chrome-extension" ]
       - uses: actions/upload-artifact@v4
         if: always()
