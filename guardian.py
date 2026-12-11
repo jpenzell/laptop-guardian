@@ -4606,8 +4606,15 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
                 return False
         run(["pbcopy"], str(folder))                  # for Load unpacked: Command-Shift-G, Command-V
         run(["open", "-R", str(folder)])              # Finder, with the folder selected (it can be dragged)
-        # Handing Chrome the address needs no permission; scripting Chrome makes macOS ask first.
-        opened = run(["open", "-a", "Google Chrome", "chrome://extensions"])
+        # Handing Chrome the address needs no permission (scripting Chrome makes macOS ask first), and it
+        # is not waited for: a Chrome opened for the first time can take a minute to answer.
+        try:
+            (menu.get("launch") or (lambda c: subprocess.Popen(c, start_new_session=True, stdin=subprocess.DEVNULL,
+                                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)))(
+                ["open", "-a", "Google Chrome", "chrome://extensions"])
+            opened = True
+        except OSError:
+            opened = False
         if not opened:
             script = ('tell application "Google Chrome"\nactivate\nif (count of windows) = 0 then make new window\n'
                       'tell front window to make new tab with properties {URL:"chrome://extensions"}\nend tell')
@@ -4621,7 +4628,9 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
         log_event("menu_chrome_ext_add", opened=bool(opened))
         # its own process: a window someone reads for minutes must not hold up Guardian's other jobs
         (menu.get("show_steps") or show_steps_detached)(steps)
-        say("Chrome's Extensions page and the extension's folder are open; the steps are in a window.")
+        say("Chrome's Extensions page and the extension's folder are open; the steps are in a window." if opened else
+            "The extension's folder is open and the steps are in a window. Type chrome://extensions into Chrome.",
+            ok=bool(opened))
     elif action == "reclaim":
         def job():
             import scratch

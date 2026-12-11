@@ -3679,23 +3679,28 @@ class ClicksActTests(unittest.TestCase):
             g.HELPER_STARTED = g.time.time() - 3600
             g.chrome_installed = lambda: False
             self.assertNotIn("chrome_ext_add", [e["id"] for e in g.menu_extra(self.cfg)], "no Chrome, no entry")
-            ran, scripts, steps = [], [], []
+            ran, scripts, steps, launched = [], [], [], []
             self.menu.update(run=lambda cmd, inp=None: ran.append((cmd, inp)) or True,
-                             osascript=lambda sc: scripts.append(sc) or True, show_steps=steps.append)
+                             osascript=lambda sc: scripts.append(sc) or True, show_steps=steps.append,
+                             launch=launched.append)
             self.click("chrome_ext_add")
             folder = str(g.Path(g.__file__).resolve().parent / "chrome-extension")
             self.assertEqual(ran[0], (["pbcopy"], folder), "the folder's location is on the clipboard")
             self.assertEqual(ran[1], (["open", "-R", folder], None), "Finder shows the folder")
-            self.assertEqual(ran[2], (["open", "-a", "Google Chrome", "chrome://extensions"], None),
-                             "Chrome is handed the address: no permission prompt")
+            self.assertEqual(launched, [["open", "-a", "Google Chrome", "chrome://extensions"]],
+                             "Chrome is handed the address, not waited for: no permission prompt, no hold-up")
             self.assertEqual(scripts, [], "AppleScript only if that failed")
-            def slow_chrome(cmd, inp=None):
-                if cmd[:2] == ["open", "-a"]:
-                    raise g.subprocess.TimeoutExpired(cmd, 30)
-                return True
-            self.menu["run"] = slow_chrome
+
+            def no_open(cmd):
+                raise OSError("no open")
+            self.menu["launch"] = no_open
+
+            def slow(sc):
+                raise g.subprocess.TimeoutExpired("osascript", 30)
+            self.menu["osascript"] = slow
             self.click("chrome_ext_add")
-            self.assertIn('{URL:"chrome://extensions"}', scripts[0])
+            self.assertIn("type chrome://extensions", steps[-1], "the steps say how to get there by hand")
+            self.assertEqual(len(steps), 2, "the folder and the steps still come up")
             self.assertIn("Developer mode", steps[0])
             self.assertIn("which just opened", steps[0])
             self.assertIn("Load unpacked", steps[0])
