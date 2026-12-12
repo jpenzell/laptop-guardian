@@ -286,6 +286,45 @@ class ScratchTests(unittest.TestCase):
         self.assertIn("Reclaimable now:", text)
 
 
+class UnreadableTests(unittest.TestCase):
+    """On the first real Mac one folder answered "Input/output error" and the census, the
+    daily tidy-up and the disk ledger all failed with it for days."""
+
+    def test_an_unreadable_entry_is_skipped_not_fatal(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        home = tmp / "home"
+        mk(home / "Library/Logs/old.log", 1024, age_days=45)
+        mk(home / "Library/Caches/com.example/a", 512)
+        bad = home / "Library/Caches/broken"
+        mk(bad / "x", 4)
+        real_exists, real_is_dir, real_lstat = Path.exists, Path.is_dir, Path.lstat
+
+        def eio(*_a):
+            raise OSError(5, "Input/output error")
+
+        def exists(p, *a, **k):
+            return eio() if p == bad else real_exists(p, *a, **k)
+
+        def is_dir(p, *a, **k):
+            return eio() if p == bad else real_is_dir(p, *a, **k)
+
+        def lstat(p, *a, **k):
+            return eio() if p == bad else real_lstat(p, *a, **k)
+        Path.exists, Path.is_dir, Path.lstat = exists, is_dir, lstat
+        try:
+            self.assertFalse(scratch._present(bad))
+            self.assertFalse(scratch._real_dir(bad))
+            self.assertEqual(scratch._delete_entry(bad, dry_run=False), 0, "left alone, counted as nothing")
+            rows = scratch.census(home)
+            self.assertTrue(rows, "the census finishes")
+            r = scratch.reclaim("safe-old", home=home, dry_run=False, rows=rows)
+            self.assertGreaterEqual(r["freed_mb"], 1, "the old log still goes")
+            scratch.reclaim("safe", home=home, dry_run=True, rows=rows)
+        finally:
+            Path.exists, Path.is_dir, Path.lstat = real_exists, real_is_dir, real_lstat
+
+
 class BlockedTests(unittest.TestCase):
     """macOS can refuse a background program the Documents, Downloads and Desktop folders.
     The first real Mac's agent wrote 'Documents: 0' into its ledger; the folder held 41 GB."""

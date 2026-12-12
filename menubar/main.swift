@@ -66,6 +66,7 @@ struct GState {
     var issues: [Issue] = []
     var lastText = ""
     var lastTS: Double = 0
+    var lastAction = ""
     var lastOK = true
     var refreshable: [String] = []
     var refreshBusy: [String: Int] = [:]
@@ -135,6 +136,7 @@ func loadState(_ url: URL) -> GState? {
     }
     if let l = d["last_action"] as? [String: Any] {
         s.lastText = l["text"] as? String ?? ""
+        s.lastAction = l["action"] as? String ?? ""
         s.lastTS = num(l["ts"]) ?? 0
         s.lastOK = (l["ok"] as? Bool) ?? true
     }
@@ -475,6 +477,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pageWindow: NSWindow?
     private var dialogWindow: NSWindow?
     private var dialogStatus: NSTextField?
+    private var dialogWaitingFor = ""       // a button sent this action; the dialog shows how it ends
+    private var dialogSentAt: Double = 0
     private var dialogPopup: NSPopUpButton?
     private var dialogChoiceIDs: [String] = []
     private var dialogButtons: [[String: Any]] = []
@@ -628,6 +632,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         status.isHidden = true
         dialogStatus = status
         stack.addArrangedSubview(status)
+        dialogWaitingFor = ""
+        if let st = spec["status"] as? [String: Any], let text = st["text"] as? String, !text.isEmpty {
+            status.textColor = ((st["ok"] as? Bool) ?? true) ? .systemGreen : .systemRed
+            status.stringValue = text
+            status.isHidden = false
+        }
 
         dialogButtons = spec["buttons"] as? [[String: Any]] ?? [["label": "Close", "do": "close"]]
         dialogButtonViews = []
@@ -715,6 +725,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 for (i, view) in dialogButtonViews.enumerated()
                 where (dialogButtons[i]["do"] as? String) != "close" { view.isEnabled = false }
                 dialogPopup?.isEnabled = false
+                dialogWaitingFor = action
+                dialogSentAt = Date().timeIntervalSince1970
             }
         default:
             dialogWindow?.close()
@@ -757,9 +769,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         w.orderFrontRegardless()
     }
 
+    /// A dialog that sent a job and is still saying "Copying..." hears how it ended: the answer
+    /// goes under the buttons and they work again. (Before, the window waited forever and the
+    /// answer only reached the menu, so a move looked like it never happened.)
+    func dialogHearsBack(_ s: GState) {
+        guard !dialogWaitingFor.isEmpty, let w = dialogWindow, w.isVisible else { return }
+        guard s.lastAction == dialogWaitingFor, s.lastTS >= dialogSentAt - 2,
+              s.busy != "menu:\(dialogWaitingFor)", !s.lastText.isEmpty else { return }
+        dialogWaitingFor = ""
+        dialogSay(s.lastText, ok: s.lastOK)
+        for view in dialogButtonViews { view.isEnabled = true }
+        dialogPopup?.isEnabled = true
+    }
+
     func reload() {
         postNotifications()
         state = loadState(stateURL)
+        if let s = state { dialogHearsBack(s) }
         if let s = state, !s.pagePath.isEmpty, s.pageTS > pageShownTS,
            Date().timeIntervalSince1970 - s.pageTS < 120 {
             pageShownTS = s.pageTS

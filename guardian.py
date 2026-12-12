@@ -44,7 +44,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -1515,11 +1515,21 @@ class Background:
             try:
                 fn()
             except Exception as e:  # pragma: no cover
-                log_event("error", error=repr(e), job=name)
+                log_event("error", error=repr(e), job=name, where=error_where(e))
         self.name = name
         self.thread = threading.Thread(target=run, name=f"guardian-{name}", daemon=True)
         self.thread.start()
         return True
+
+
+def error_where(e: BaseException) -> str:
+    """'scratch.py:226 expand' for the innermost frame in Guardian's own files: on the first real
+    Mac three jobs failed for days with a bare "Input/output error" and nothing said where."""
+    import traceback
+    mine = [f for f in traceback.extract_tb(e.__traceback__)
+            if Path(f.filename).name in ("guardian.py", "scratch.py", "archive.py")]
+    f = mine[-1] if mine else None
+    return f"{Path(f.filename).name}:{f.lineno} {f.name}" if f else ""
 
 
 def apply_decisions(decisions: list, cfg: dict, quiet: str = "", dry_run: bool = False,
@@ -2469,6 +2479,9 @@ def free_space_move(cfg: dict, menu: dict, picked: str, everything: bool = False
     chosen = [c for c in cands if c["kind"] == "folder"
               and ((everything and c.get("days", 0) > 0) or c["id"] == picked)]
     volume = fs.get("volume")
+    if not chosen and any(c["id"] == picked and c["kind"] == "file" for c in cands):
+        return {"text": "That one is a file, and Guardian only moves folders. Use Show it in Finder to look at "
+                        "it, then drag it to the Trash or to the drive yourself.", "moved": [], "ok": False}
     if not chosen or not volume:
         return {"text": "Open \"Free up disk space\" again and pick a folder." if not chosen else
                 "No external drive is connected.", "moved": [], "ok": False}
@@ -2479,9 +2492,25 @@ def free_space_move(cfg: dict, menu: dict, picked: str, everything: bool = False
             kept.append((c["name"], plan.get("why") or "it changed since the list was made"))
             continue
         res = archive_run(cfg, plan, announce=False)
+        if res.get("busy"):
+            kept.append((c["name"], "another move to the drive was still running"))
+            continue
         moved += res["moved"]
         kept += [(r["name"], r["why"]) for r in res["kept"]]
     mb = sum(r["mb"] for r in moved)
+    # The list is what the dialog shows next: a moved folder leaves it, one that stayed says why.
+    # (On the first real Mac the dialog kept offering the same folder, with no word on how the
+    # last try went.)
+    gone = {r["name"] for r in moved}
+    why = dict(kept)
+    left = []
+    for c in cands:
+        if c in chosen and c["name"] in gone:
+            continue
+        if c in chosen and c["name"] in why:
+            c = dict(c, label=c.get("label", c["name"]).split(" \u2014 stayed")[0] + f" \u2014 stayed last time: {why[c['name']]}"[:200])
+        left.append(c)
+    fs["cands"] = left
     free = sample_system().get("disk_free_gb")
     text = (f"Moved {len(moved)} folder{'s' if len(moved) != 1 else ''} ({mb / 1024:.1f} GB) to {volume['name']}, each "
             f"copy checked; {free} GB free now." if moved else "Nothing was moved.")
@@ -2489,6 +2518,33 @@ def free_space_move(cfg: dict, menu: dict, picked: str, everything: bool = False
         text += " Stayed: " + "; ".join(f"{n} ({w})" for n, w in kept[:3]) + "."
     log_event("free_space", phase="moved", moved=len(moved), mb=mb, kept=kept[:5], volume=volume["name"])
     return {"text": text, "moved": moved, "ok": bool(moved)}
+
+
+def free_space_reshow(cfg: dict, menu: dict, text: str, ok: bool) -> dict:
+    """Draw the dialog again from the list as it now stands, with the outcome under it, so the
+    window that said "Copying..." ends with what happened instead of waiting forever."""
+    fs = menu.get("free_space") or {}
+    spec = free_space_dialog(fs.get("cands") or [], sample_system().get("disk_free_gb") or 0,
+                             cfg["disk_floor_gb"], fs.get("volume"))
+    spec["status"] = {"text": text, "ok": ok}
+    show_dialog("free-space.json", spec, "Free up disk space")
+    return spec
+
+
+def free_space_auto(cfg: dict, menu: dict, now: float = None) -> bool:
+    """The once-a-day offer when the disk is under the floor. Shown only when the list changed
+    since the last time it was offered, or a week has passed: the same list every morning is a
+    nag, not news. Returns True when it was shown."""
+    now = now or time.time()
+    spec = free_space_build(cfg, menu, show=False)
+    ids = sorted(i["id"] for i in spec["choices"]["items"])
+    last = menu.get("free_space_auto") or {}
+    if not ids or (ids == last.get("ids") and now - last.get("ts", 0) < 7 * 86400):
+        log_event("free_space", phase="auto-skipped", items=len(ids))
+        return False
+    menu["free_space_auto"] = {"ids": ids, "ts": now}
+    show_dialog("free-space.json", spec, "Free up disk space")
+    return True
 
 
 def second_copy_dialog(homes: dict, places: list) -> dict:
@@ -4456,8 +4512,14 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
         picked, everything = req.get("thread"), bool(req.get("all"))
 
         def job():
-            res = free_space_move(cfg, menu, picked, everything)
+            try:
+                res = free_space_move(cfg, menu, picked, everything)
+            except Exception as e:      # the dialog must hear how it ended, whatever happened
+                log_event("error", error=repr(e), job="free_space_move", where=error_where(e))
+                res = {"text": f"The move stopped with an error ({e.__class__.__name__}: {str(e)[:120]}). "
+                               "Nothing was removed from this Mac.", "moved": [], "ok": False}
             say(res["text"], ok=res["ok"])
+            free_space_reshow(cfg, menu, res["text"], res["ok"])
             if res["moved"]:
                 notify("Guardian", res["text"], cfg)
         later(job, "Copying to the drive and checking the copy...")
@@ -5290,7 +5352,7 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                     # At the Mac, but not in the middle of typing (a dialog takes the keyboard).
                     if present is not None and cfg["refresh"].get("ask_pause_seconds", 10) <= present < 600:
                         menu["free_space_offered"] = t_now
-                        background.submit("free-space", lambda: free_space_build(cfg, menu))
+                        background.submit("free-space", lambda: free_space_auto(cfg, menu))
                 for app in quit_tracker(quit_state, running_apps(snap["procs"]), guard):
                     tight = free_gb is not None and free_gb < dcfg["clear_on_quit_below_gb"]
                     if not (cfg["mode"] == "act" and cfg["scratch"]["auto_reclaim_in_act_mode"]
@@ -6581,9 +6643,21 @@ def mirror_text(cfg: dict, doctor_text: str = "") -> str:
     lines += ["", "About 2,880 looks is a full day awake. \"Tight\" is the share of looks with macOS under memory "
                   "pressure; \"slow spells\" are the times memory was being shuffled fast enough to feel.", "",
               render_report(24).replace("# Guardian report", "## Report")]
+    fs = [e for e in read_events(72) if e.get("kind") == "free_space" and e.get("phase") in ("moved", "auto-skipped")][-6:]
+    if fs:
+        lines += ["## Free up disk space, last 3 days", ""]
+        for e in fs:
+            if e["phase"] == "moved":
+                kept = "; ".join(f"{k[0]} ({k[1]})" for k in (e.get("kept") or []) if isinstance(k, (list, tuple)) and len(k) == 2)
+                lines.append(f"- {e['ts']}: moved {e.get('moved', 0)} ({(e.get('mb') or 0) / 1024:.1f} GB) to "
+                             f"{e.get('volume')}" + (f"; stayed: {kept[:300]}" if kept else ""))
+            else:
+                lines.append(f"- {e['ts']}: not shown again: same list as before")
+        lines.append("")
     errs = [e for e in read_events(72) if e.get("kind") == "error"][-8:]
     if errs:
-        lines += ["## Errors, last 3 days", ""] + [f"- {e['ts']}: {e.get('job') or ''} {str(e.get('error'))[:200]}" for e in errs] + [""]
+        lines += ["## Errors, last 3 days", ""] + [f"- {e['ts']}: {e.get('job') or ''} {str(e.get('error'))[:200]}"
+                                                   + (f" (at {e['where']})" if e.get("where") else "") for e in errs] + [""]
     if doctor_text:
         lines += ["## Check-up", "", "```", doctor_text.rstrip(), "```", ""]
     return "\n".join(lines) + "\n"

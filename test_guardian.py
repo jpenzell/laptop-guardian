@@ -3577,16 +3577,64 @@ class FreeSpaceTests(unittest.TestCase):
             self.assertIn("31.0 GB free now", res["text"])
             res = g.free_space_move(self.cfg, menu, "file:a")
             self.assertFalse(res["ok"], "a file is never moved from here")
+            self.assertIn("only moves folders", res["text"])
+            self.assertNotIn("work:b", [c["id"] for c in menu["free_space"]["cands"]],
+                             "a moved folder leaves the list, so it is never offered again")
             calls.clear()
             res = g.free_space_move(self.cfg, menu, None, everything=True)
-            self.assertEqual(calls, ["b"], "every unused folder, the vanished one skipped; c may be in use today")
-            calls.clear()
+            self.assertEqual(calls, [], "the only other unused folder has vanished; c may be in use today")
+            self.assertIn("Stayed: gone (it moved)", res["text"])
+            gone = next(c for c in menu["free_space"]["cands"] if c["id"] == "work:gone")
+            self.assertIn("stayed last time: it moved", gone["label"], "the list says how the last try went")
+            g.free_space_move(self.cfg, menu, None, everything=True)
+            gone = next(c for c in menu["free_space"]["cands"] if c["id"] == "work:gone")
+            self.assertEqual(gone["label"].count("stayed last time"), 1)
             g.free_space_move(self.cfg, menu, "big:c")
             self.assertEqual(calls, ["c"], "a folder that may be in use moves only when picked on its own")
-            self.assertIn("Stayed: gone", res["text"])
             self.assertFalse(g.free_space_move(self.cfg, {}, "work:b")["ok"], "no list yet")
+            g.archive_run = lambda cfg, plan, announce=False: {"moved": [], "kept": [], "busy": True}
+            menu["free_space"]["cands"].append({"id": "work:e", "kind": "folder", "mb": 900, "path": "/x/e",
+                                                "root": "/x", "name": "e", "days": 30, "label": "e"})
+            res = g.free_space_move(self.cfg, menu, "work:e")
+            self.assertIn("another move to the drive was still running", res["text"])
         finally:
             g.archive_plan, g.archive_run, g.sample_system = saved
+
+    def test_the_dialog_ends_with_the_outcome_and_the_daily_offer_does_not_repeat_itself(self):
+        shown, saved = [], (g.show_dialog, g.free_space_build, g.sample_system, g.log_event)
+        g.show_dialog = lambda name, spec, title: shown.append(spec)
+        g.sample_system = lambda: {"disk_free_gb": 17.0}
+        g.log_event = lambda kind, **kw: kw
+        items = [{"id": "work:a", "label": "a"}]
+        g.free_space_build = lambda cfg, menu, show=True: {"choices": {"items": list(items)}}
+        try:
+            menu = {"free_space": {"cands": [{"id": "work:b", "kind": "folder", "mb": 5100, "label": "b", "path": "/x/b",
+                                              "root": "/x", "name": "b", "days": 30}],
+                                   "volume": {"name": "My Passport"}}}
+            spec = g.free_space_reshow(self.cfg, menu, "Moved 1 folder", True)
+            self.assertEqual(spec["status"], {"text": "Moved 1 folder", "ok": True})
+            self.assertEqual(spec["choices"]["items"][0]["id"], "work:b", "drawn from the list as it now stands")
+            shown.clear()
+            menu = {}
+            self.assertTrue(g.free_space_auto(self.cfg, menu, now=1000.0))
+            self.assertFalse(g.free_space_auto(self.cfg, menu, now=1000.0 + 86400), "same list the next day: not again")
+            items.append({"id": "work:c", "label": "c"})
+            self.assertTrue(g.free_space_auto(self.cfg, menu, now=1000.0 + 2 * 86400), "something new to offer")
+            self.assertTrue(g.free_space_auto(self.cfg, menu, now=1000.0 + 10 * 86400), "a week on, once more")
+            items.clear()
+            self.assertFalse(g.free_space_auto(self.cfg, menu, now=1000.0 + 30 * 86400), "nothing to offer")
+            self.assertEqual(len(shown), 3)
+        finally:
+            g.show_dialog, g.free_space_build, g.sample_system, g.log_event = saved
+
+    def test_background_errors_say_where(self):
+        try:
+            import scratch
+            scratch.expand(None, "x")
+        except Exception as e:
+            self.assertRegex(g.error_where(e), r"^scratch\.py:\d+ expand$")
+        else:
+            self.fail("expand(None, ...) should have raised")
 
     def test_second_copy_dialog_lists_the_other_drives(self):
         homes = {"drive": "My Passport", "single": [1, 2, 3], "mb": 5000}

@@ -5,6 +5,20 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## 1.4.4 (2026-12-12): Free up disk space says how it went
+
+- After **Move it to the drive**, the dialog now ends with the outcome under its buttons (moved,
+  or why the folder stayed) instead of saying "Copying..." until it was closed. A moved folder
+  leaves the list; one that stayed says why next to its name.
+- Picking a file and clicking Move now says that Guardian only moves folders, and to use
+  Show it in Finder.
+- The once-a-day offer is not shown again when its list is the same as last time (it comes back
+  after a week, or as soon as something new is worth moving).
+- One unreadable folder ("Input/output error") no longer stops the disk measurement, the daily
+  tidy-up of caches and old logs, and the disk ledger. On the first real Mac all three had failed
+  for two days. Errors on the status page now say where in Guardian they happened.
+- The status page lists what Free up disk space moved or kept in the last three days.
+
 ## 1.4.3 (2026-12-10): adding the Chrome extension from the menu
 
 - **Add the Chrome extension…** appears under This Mac's Guardian when Chrome is installed and

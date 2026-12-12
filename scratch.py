@@ -201,7 +201,7 @@ def du_children_kb(path: Path):
     kids = {}
     try:
         for c in path.iterdir():
-            if c.is_dir() and not c.is_symlink():
+            if _real_dir(c):
                 kids[c] = du_kb(c)
     except OSError:
         pass
@@ -221,11 +221,28 @@ def readable(path) -> bool:
         return False
 
 
+def _present(p: Path) -> bool:
+    """Exists and is not a symlink. Any error reading it counts as absent: on the first real Mac
+    a folder answered "Input/output error" (Python's exists() only swallows "not found"), and
+    the census, the daily tidy-up and the disk ledger all failed for days because of it."""
+    try:
+        return p.exists() and not p.is_symlink()
+    except OSError:
+        return False
+
+
 def expand(home: Path, pattern: str) -> list:
     if any(ch in pattern for ch in "*?["):
-        return [p for p in home.glob(pattern) if p.exists() and not p.is_symlink()]
+        out = []
+        try:
+            for p in home.glob(pattern):
+                if _present(p):
+                    out.append(p)
+        except OSError:
+            pass                      # what was found before the unreadable folder still counts
+        return out
     p = home / pattern
-    return [p] if p.exists() and not p.is_symlink() else []
+    return [p] if _present(p) else []
 
 
 def census(home: Path = None, only_app: str = None) -> list:
@@ -315,7 +332,7 @@ def system_buckets(temp_dir: Path = None, vm_dir: Path = Path("/System/Volumes/V
     out = []
 
     def add(name: str, what: str, paths: list):
-        kb = sum(du_kb(Path(p)) for p in paths if p and Path(p).exists())
+        kb = sum(du_kb(Path(p)) for p in paths if p and _present(Path(p)))
         out.append({"name": name, "what": what, "mb": kb // 1024})
 
     add("Temporary files", "scratch space of apps, agents and test runs; macOS clears what is 3 days old",
@@ -494,17 +511,27 @@ def _older_than(path: Path, days: int, moved: bool = False) -> bool:
         return False
 
 
+def _real_dir(p: Path) -> bool:
+    """A folder, not a link to one. An unreadable entry is neither (see _present)."""
+    try:
+        return p.is_dir() and not p.is_symlink()
+    except OSError:
+        return False
+
+
 def _delete_entry(p: Path, dry_run: bool) -> int:
-    """Delete one directory entry (file, symlink, or tree). Returns KB freed (estimated)."""
-    kb = du_kb(p) if p.is_dir() and not p.is_symlink() else max(1, p.lstat().st_size // 1024)
-    if not dry_run:
-        try:
-            if p.is_dir() and not p.is_symlink():
+    """Delete one directory entry (file, symlink, or tree). Returns KB freed (estimated).
+    An entry that cannot be read is left alone and counts as nothing."""
+    try:
+        tree = _real_dir(p)
+        kb = du_kb(p) if tree else max(1, p.lstat().st_size // 1024)
+        if not dry_run:
+            if tree:
                 shutil.rmtree(p, ignore_errors=True)
             else:
                 p.unlink()
-        except OSError:
-            return 0
+    except OSError:
+        return 0
     return kb
 
 
@@ -519,7 +546,7 @@ def _reclaim_old_files(p: Path, days: int, dry_run: bool):
                    and not os.path.join(root, d).endswith(os.path.join("Library", "Logs", "guardian"))]
         for f in files:
             fp = Path(root) / f
-            if fp.is_symlink() or not _older_than(fp, days):
+            if os.path.islink(fp) or not _older_than(fp, days):
                 continue
             freed_kb += _delete_entry(fp, dry_run)
             n += 1
@@ -550,7 +577,10 @@ def reclaim(tier: str, home: Path = None, dry_run: bool = True, running: set = f
             except ValueError:
                 result["skipped"].append({"name": r["name"], "why": f"{p} is outside home"})
                 continue
-            if not p.is_dir() or p.is_symlink():
+            except OSError:
+                result["skipped"].append({"name": r["name"], "why": f"{p} could not be read"})
+                continue
+            if not _real_dir(p):
                 continue
             method = r["method"] or "clear"
             if method.startswith("older-files:"):
