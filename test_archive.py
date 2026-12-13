@@ -7,6 +7,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest import mock
 
@@ -148,6 +149,20 @@ class ScanTests(Base):
         (self.home / "Linked").symlink_to(self.home / "Library")
         self.assertTrue(archive.root_problem(self.home / "Linked", self.home), "a link into Library")
         self.assertEqual(archive.scan(["Downloads", ".codex/sessions"], 0, 0, home=self.home), [])
+
+    def test_one_folder_answering_with_an_io_error_does_not_stop_the_scan(self):
+        self.work_folder("2026-09-17", days=40)
+        sick = self.work_folder("2026-09-18", days=40)
+        real = os.lstat
+
+        def lstat(p, *a, **k):
+            if Path(p) == sick:
+                raise OSError(5, "Input/output error")
+            return real(p, *a, **k)
+        with unittest.mock.patch("archive.os.lstat", lstat):
+            rows = self.scan()
+        self.assertIn("2026-09-17", rows)
+        self.assertNotIn("2026-09-18", rows)
 
     def test_a_folder_with_one_recent_file_deep_inside_stays(self):
         # the first real Mac: a 22 GB folder dated September whose build logs were two weeks old

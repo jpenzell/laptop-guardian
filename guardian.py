@@ -416,16 +416,24 @@ def hygiene_due(now: datetime, last_ts: float, cfg: dict, up_since: float) -> bo
     return now.hour == cfg["hygiene"]["hour"]
 
 
-def run_hygiene(cfg: dict, sample: dict, running: set, dry_run: bool = False) -> dict:
-    """Proactive tidy-up: old logs/trash always; safe caches when they are big or disk is tight."""
+def run_hygiene(cfg: dict, sample: dict, running: set, dry_run: bool = False, running_now=None) -> dict:
+    """Proactive tidy-up: old logs/trash always; safe caches when they are big or disk is tight.
+    `running_now()`, when given, is asked again after the census: measuring takes minutes, and an
+    app opened meanwhile must keep its caches."""
     import scratch
     rows = scratch.census()
+    if running_now is not None:
+        try:
+            running = set(running) | set(running_now())
+        except Exception:
+            pass                       # cannot look again: the earlier list still holds
     hy = cfg["hygiene"]
     reclaimable = scratch.reclaimable_mb(rows, ("safe",), running)
     ram_mb = sample.get("mem_total_mb") or 0
-    disk_mb = (sample.get("disk_free_gb") or 0) * 1024
-    do_safe = reclaimable >= hy["safe_tier_when_reclaimable_gb"] * 1024 or \
-        (ram_mb and disk_mb < hy["safe_tier_when_disk_below_x_ram"] * ram_mb)
+    free_gb = sample.get("disk_free_gb")
+    # Free space that could not be measured is unknown, not zero: it must not look like a full disk.
+    tight = bool(ram_mb) and free_gb is not None and free_gb * 1024 < hy["safe_tier_when_disk_below_x_ram"] * ram_mb
+    do_safe = reclaimable >= hy["safe_tier_when_reclaimable_gb"] * 1024 or tight
     out = {"dry_run": dry_run, "freed_mb": 0, "tiers": [], "safe_reclaimable_mb": reclaimable,
            "safe_tier_run": bool(do_safe)}
     for tier in (["safe-old"] + (["safe"] if do_safe else [])):
@@ -1402,12 +1410,33 @@ def notify_sweep(max_age: float = 20.0) -> int:
     return shown
 
 
+# Events that could not be written (a full or read-only disk): kept here, newest last, and
+# written ahead of the next event once writing works again. Never more than this many.
+UNWRITTEN = []
+UNWRITTEN_MAX = 200
+
+
 def log_event(kind: str, **fields):
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    """Append one event to the diary. If the diary cannot be written (a full disk is exactly
+    when errors pile up), the event is held in memory and printed to stderr (launchd keeps
+    that), never raised: reporting a problem must not become the problem."""
     rec = {"ts": datetime.now().isoformat(timespec="seconds"), "host": HOSTNAME, "kind": kind}
     rec.update(fields)
-    with EVENTS_PATH.open("a") as f:
-        f.write(json.dumps(rec, default=str) + "\n")
+    line = json.dumps(rec, default=str) + "\n"
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with EVENTS_PATH.open("a") as f:
+            if UNWRITTEN:
+                f.write("".join(UNWRITTEN))
+                UNWRITTEN.clear()
+            f.write(line)
+    except OSError as e:
+        UNWRITTEN.append(line)
+        del UNWRITTEN[:-UNWRITTEN_MAX]
+        try:
+            sys.stderr.write(f"guardian: could not write the diary ({e.strerror or e}): {line}")
+        except Exception:
+            pass
     return rec
 
 
@@ -2223,11 +2252,15 @@ def ledger_path() -> Path:
 
 
 def read_ledger(limit: int = 400) -> list:
+    """The ledger's last entries; [] when it is missing or cannot be read (an unreadable file
+    must not stop the helper from starting: it is read before the main loop)."""
     p = ledger_path()
-    if not p.exists():
+    try:
+        text = p.read_text(errors="replace")
+    except OSError:
         return []
     out = []
-    for line in p.read_text().splitlines()[-limit:]:
+    for line in text.splitlines()[-limit:]:
         try:
             out.append(json.loads(line))
         except ValueError:
@@ -2712,7 +2745,13 @@ def full_access():
     Mac has none of them to try. Tells 'no permission at all' from 'some folders only'."""
     import scratch
     probes = [HOME / "Library" / n for n in ("Safari", "Mail", "Messages")]
-    return next((scratch.readable(q) for q in probes if q.is_dir()), None)
+
+    def there(q):
+        try:
+            return q.is_dir()
+        except OSError:                # "Input/output error" and the like: cannot use it as a probe
+            return False
+    return next((scratch.readable(q) for q in probes if there(q)), None)
 
 
 def access_check(cfg: dict) -> dict:
@@ -5473,7 +5512,8 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                 last_hygiene = now.timestamp()
 
                 def hygiene_job(cfg=cfg, sample=snap["sample"], running=running_apps(snap["procs"])):
-                    h = run_hygiene(cfg, sample, running, dry_run=dry_run)
+                    h = run_hygiene(cfg, sample, running, dry_run=dry_run,
+                                    running_now=lambda: running_apps(classify(list_processes(), cfg, os.getuid())))
                     log_event("hygiene", **h)
                     if h["freed_mb"] >= 256:
                         notify("Guardian", f"Tidied up: freed {h['freed_mb'] / 1024:.1f}GB of caches and old logs.", cfg)

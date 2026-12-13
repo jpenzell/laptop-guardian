@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import scratch
@@ -284,6 +285,64 @@ class ScratchTests(unittest.TestCase):
         self.assertIn("Disk free: 12.5 GB", text)
         self.assertIn("Claude is running; skipped", text)
         self.assertIn("Reclaimable now:", text)
+
+
+class IncompleteTests(unittest.TestCase):
+    """A size that is only partly known is not a size: it must not be compared or counted."""
+    setUp, rows, by = ScratchTests.setUp, ScratchTests.rows, ScratchTests.by
+
+    def test_out_of_time_rows_are_incomplete_and_left_out_of_the_ledger(self):
+        rows = scratch.census(self.home, budget_s=0)
+        chrome = self.by(rows, "Chrome caches")
+        self.assertTrue(chrome.get("incomplete"))
+        entry = scratch.ledger_entry(rows, [], 10.0, time.time())
+        self.assertNotIn("Chrome caches", entry["items"])
+        self.assertIn("Chrome caches", entry["incomplete"])
+
+    def test_a_path_that_answers_with_an_error_makes_its_row_incomplete_not_zero(self):
+        bad = self.home / "Library/Application Support/Claude/Cache"
+        real = os.lstat
+
+        def lstat(p, *a, **k):
+            if Path(p) == bad:
+                raise OSError(5, "Input/output error")
+            return real(p, *a, **k)
+        old_rows = self.rows()
+        with unittest.mock.patch("scratch.os.lstat", lstat):
+            rows = self.rows()
+        names = [r["name"] for r in rows if r.get("incomplete")]
+        self.assertTrue(names, "some row must admit it could not see everything")
+        old = scratch.ledger_entry(old_rows, [], 10.0, time.time() - 3600)
+        new = scratch.ledger_entry(rows, [], 10.0, time.time())
+        diff = scratch.ledger_diff(old, new)
+        self.assertFalse([n for n, _mb in diff["changes"] if n in names], "an unread row is not a change")
+        self.assertTrue(set(names) <= set(diff["unreadable"]))
+
+    def test_a_du_that_could_not_read_everything_is_incomplete(self):
+        if not shutil.which("du"):
+            self.skipTest("no du")
+        real = scratch.subprocess.run
+
+        def run(cmd, *a, **k):
+            r = real(cmd, *a, **k)
+            return scratch.subprocess.CompletedProcess(r.args, 1, r.stdout, "du: Permission denied")
+        with unittest.mock.patch("scratch.subprocess.run", run):
+            kb, ok = scratch.measure_kb(self.home / "Library")
+        self.assertGreater(kb, 0)
+        self.assertFalse(ok)
+
+    def test_a_timed_out_du_is_not_followed_by_a_walk(self):
+        walked = []
+        with unittest.mock.patch("scratch.subprocess.run", side_effect=scratch.subprocess.TimeoutExpired("du", 1)), \
+                unittest.mock.patch("scratch.os.walk", lambda *a, **k: walked.append(a) or iter(())):
+            self.assertEqual(scratch.measure_kb(self.home / "Library"), (0, False))
+        self.assertEqual(walked, [])
+
+    def test_only_what_was_really_removed_counts_as_freed(self):
+        cache = self.home / "Library/Application Support/Claude/Cache"
+        with unittest.mock.patch("scratch.shutil.rmtree", lambda *a, **k: None):   # removes nothing, says nothing
+            freed = scratch._delete_entry(cache, dry_run=False)
+        self.assertEqual(freed, 0)
 
 
 class UnreadableTests(unittest.TestCase):

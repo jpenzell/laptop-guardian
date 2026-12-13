@@ -250,7 +250,11 @@ def scan(roots, min_age_days: float, min_mb: float = 50, now: float = None, home
         except OSError:
             continue
         for c in children:
-            if c.name.startswith(".") or c.is_symlink() or not c.is_dir():
+            try:
+                st = os.lstat(c)       # not pathlib: its is_dir() raises on "Input/output error"
+            except OSError:
+                continue
+            if c.name.startswith(".") or not stat.S_ISDIR(st.st_mode):
                 continue
             row = {"root": str(root), "name": c.name, "path": str(c), "mb": 0, "logical_mb": 0,
                    "entries": 0, "newest": 0.0, "age_days": 0, "keep": ""}

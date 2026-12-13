@@ -158,32 +158,61 @@ BREAKDOWN = {"Other Application Support", "App containers"}
 PARTS_KEPT, PARTS_MIN_MB = 15, 50
 
 
-def du_kb(path: Path) -> int:
-    """Size in KB without following symlinks. Uses du when present (fast), else walks."""
+# The whole census shares one budget: a folder that takes `du` ten minutes (a sick disk, a
+# network mount) must not hold the only background worker for an hour, row after row.
+CENSUS_BUDGET_S = 900
+
+
+def measure_kb(path: Path, timeout: float = 600):
+    """(size in KB without following symlinks, complete?). Uses du when present (fast), else
+    walks. Not complete: du timed out or could not read part of it (it still prints a total, of
+    what it could read), or the walk hit an error. A timed-out du is not followed by a walk of
+    the same tree: that would only take longer."""
+    if timeout <= 0:
+        return 0, False
     if shutil.which("du"):
         try:
-            out = subprocess.run(["du", "-sk", str(path)], capture_output=True, text=True, timeout=600).stdout
-            return int(out.split()[0]) if out.strip() else 0
+            r = subprocess.run(["du", "-sk", str(path)], capture_output=True, text=True, timeout=timeout)
+            kb = int(r.stdout.split()[0]) if r.stdout.strip() else 0
+            return kb, r.returncode == 0
+        except subprocess.TimeoutExpired:
+            return 0, False
         except Exception:
             pass
-    total = 0
-    for root, dirs, files in os.walk(path, followlinks=False):
+    total, ok = 0, True
+
+    def oops(_e):
+        nonlocal ok
+        ok = False
+    for root, dirs, files in os.walk(path, followlinks=False, onerror=oops):
         for f in files:
             try:
                 total += os.lstat(os.path.join(root, f)).st_size
             except OSError:
-                pass
-    return total // 1024
+                ok = False
+    return total // 1024, ok
 
 
-def du_children_kb(path: Path):
+def du_kb(path: Path) -> int:
+    """Size in KB without following symlinks (what could be read)."""
+    return measure_kb(path)[0]
+
+
+def du_children_kb(path: Path, timeout: float = 600, incomplete: set = None):
     """(size of the folder in KB, {child folder: KB}) from one pass over it. For the rows that
     mean "everything else in here": 22 GB appeared in Application Support on the first real Mac
-    in an afternoon and the ledger could only say "Other Application Support"."""
+    in an afternoon and the ledger could only say "Other Application Support". A path whose
+    size is only partly known is added to `incomplete`."""
+    incomplete = set() if incomplete is None else incomplete
+    if timeout <= 0:
+        incomplete.add(path)
+        return 0, {}
     if shutil.which("du"):
         try:
-            out = subprocess.run(["du", "-k", "-d", "1", str(path)], capture_output=True, text=True,
-                                 timeout=600).stdout
+            r = subprocess.run(["du", "-k", "-d", "1", str(path)], capture_output=True, text=True, timeout=timeout)
+            out = r.stdout
+            if r.returncode != 0:
+                incomplete.add(path)
             total, kids = None, {}
             for line in out.splitlines():
                 kb, _, name = line.partition("\t")
@@ -196,16 +225,24 @@ def du_children_kb(path: Path):
                     kids[q] = int(kb)
             if total is not None:
                 return total, kids
+        except subprocess.TimeoutExpired:
+            incomplete.add(path)
+            return 0, {}
         except Exception:
             pass
     kids = {}
     try:
         for c in path.iterdir():
             if _real_dir(c):
-                kids[c] = du_kb(c)
+                kids[c], ok = measure_kb(c, timeout)
+                if not ok:
+                    incomplete.add(path)
     except OSError:
-        pass
-    return du_kb(path), kids
+        incomplete.add(path)
+    total, ok = measure_kb(path, timeout)
+    if not ok:
+        incomplete.add(path)
+    return total, kids
 
 
 def readable(path) -> bool:
@@ -221,64 +258,86 @@ def readable(path) -> bool:
         return False
 
 
-def _present(p: Path) -> bool:
-    """Exists and is not a symlink. Any error reading it counts as absent: on the first real Mac
-    a folder answered "Input/output error" (Python's exists() only swallows "not found"), and
-    the census, the daily tidy-up and the disk ledger all failed for days because of it."""
+def _present(p: Path, problems: list = None) -> bool:
+    """Exists and is not a symlink. Any error reading it counts as absent (and is noted in
+    `problems`): on the first real Mac a folder answered "Input/output error" (Python's exists()
+    only swallows "not found"), and the census, the daily tidy-up and the disk ledger all failed
+    for days because of it. Absent is not zero, though: the census marks the row incomplete."""
+    try:
+        os.lstat(p)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        if problems is not None:
+            problems.append(p)
+        return False
     try:
         return p.exists() and not p.is_symlink()
     except OSError:
+        if problems is not None:
+            problems.append(p)
         return False
 
 
-def expand(home: Path, pattern: str) -> list:
+def expand(home: Path, pattern: str, problems: list = None) -> list:
     if any(ch in pattern for ch in "*?["):
         out = []
         try:
             for p in home.glob(pattern):
-                if _present(p):
+                if _present(p, problems):
                     out.append(p)
         except OSError:
-            pass                      # what was found before the unreadable folder still counts
+            if problems is not None:   # what was found before the unreadable folder still counts
+                problems.append(home / pattern)
         return out
     p = home / pattern
-    return [p] if _present(p) else []
+    return [p] if _present(p, problems) else []
 
 
-def census(home: Path = None, only_app: str = None) -> list:
+def census(home: Path = None, only_app: str = None, budget_s: float = None) -> list:
     """Measure every known location. Returns rows sorted biggest first.
     With only_app, measure just the rows guarded by that app (its caches): seconds, not minutes,
-    which matters when the app is closed and waiting to be reopened."""
+    which matters when the app is closed and waiting to be reopened.
+    A row whose size is only partly known (a path that answered with an error, a `du` that could
+    not read everything or ran out of the census's time budget) is marked "incomplete": the
+    ledger leaves it out of comparisons, so a folder that could not be read this time does not
+    look like gigabytes freed, then gigabytes grown once it can be read again."""
     home = home or Path.home()
-    memo = {}
+    deadline = time.monotonic() + (CENSUS_BUDGET_S if budget_s is None else budget_s)
+    left = lambda: min(600.0, deadline - time.monotonic())
+    memo, incomplete = {}, set()
 
     def du(p: Path) -> int:
         if p not in memo:
-            memo[p] = du_kb(p)
+            memo[p], ok = measure_kb(p, left())
+            if not ok:
+                incomplete.add(p)
         return memo[p]
 
     found = []
     for name, globs, tier, what, method, app in LOCATIONS:
         if only_app and only_app not in ([app] if isinstance(app, str) else (app or [])):
             continue
-        paths = []
+        paths, problems = [], []
         for g in globs:
-            paths += expand(home, g)
-        found.append((name, tier, what, method, app, paths))
+            paths += expand(home, g, problems)
+        found.append((name, tier, what, method, app, paths, bool(problems)))
     rows = []
-    for name, tier, what, method, app, paths in found:
+    for name, tier, what, method, app, paths, troubled in found:
         kids = {}
         if name in BREAKDOWN:
             for p in paths:
-                memo[p], inside_p = du_children_kb(p)
+                memo[p], inside_p = du_children_kb(p, left(), incomplete)
                 kids.update(inside_p)
         kb = sum(du(p) for p in paths)
+        measured = list(paths)
         parts = None
         if name in REMAINDER:
             inside = {q for other in found if other[0] != name for q in other[5]
                       if any(p in q.parents for p in paths)}
             outermost = [q for q in inside if not any(r in q.parents for r in inside)]
             kb = max(0, kb - sum(du(q) for q in outermost))
+            measured += outermost
             if kids:
                 # each child folder minus what is named in another row, biggest first
                 own = {c: c_kb - sum(du(q) for q in outermost if q == c or c in q.parents)
@@ -289,6 +348,8 @@ def census(home: Path = None, only_app: str = None) -> list:
         row = {"name": name, "tier": tier, "what": what, "method": method, "app": app,
                "paths": [str(p) for p in paths], "mb": kb // 1024,
                "unreadable": any(not readable(p) for p in paths)}
+        if troubled or any(p in incomplete for p in measured):
+            row["incomplete"] = True
         if parts:
             row["parts"] = parts
         rows.append(row)
@@ -371,15 +432,18 @@ def comparable(a: dict, b: dict) -> bool:
 def ledger_entry(rows: list, buckets: list, free_gb, ts: float, access: str = None) -> dict:
     """One ledger line. A place that could not be read is listed under 'unreadable' and left
     out of 'items': unknown is not zero."""
-    items = {r["name"]: r["mb"] for r in rows if not r.get("unreadable")}
+    items = {r["name"]: r["mb"] for r in rows if not r.get("unreadable") and not r.get("incomplete")}
     items.update({b["name"]: b["mb"] for b in buckets})
     entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts)), "free_gb": free_gb, "items": items}
-    parts = {r["name"]: r["parts"] for r in rows if r.get("parts") and not r.get("unreadable")}
+    parts = {r["name"]: r["parts"] for r in rows if r.get("parts") and not r.get("unreadable") and not r.get("incomplete")}
     if parts:
         entry["parts"] = parts
     blind = sorted(r["name"] for r in rows if r.get("unreadable"))
     if blind:
         entry["unreadable"] = blind
+    partial = sorted(r["name"] for r in rows if r.get("incomplete") and not r.get("unreadable"))
+    if partial:
+        entry["incomplete"] = partial
     if access:
         entry["access"] = access
     return entry
@@ -393,7 +457,7 @@ def ledger_diff(old: dict, new: dict) -> dict:
                 "unreadable": [], "incomparable": True}
     names = set(old["items"]) & set(new["items"])      # only what both snapshots really measured
     blind = sorted((set(old["items"]) ^ set(new["items"])) | set(old.get("unreadable", []))
-                   | set(new.get("unreadable", [])))
+                   | set(new.get("unreadable", [])) | set(old.get("incomplete", [])) | set(new.get("incomplete", [])))
     changes = [(n, new["items"][n] - old["items"][n]) for n in names]
     changes = sorted((c for c in changes if c[1]), key=lambda c: -abs(c[1]))
     used_mb = None
@@ -528,6 +592,9 @@ def _delete_entry(p: Path, dry_run: bool) -> int:
         if not dry_run:
             if tree:
                 shutil.rmtree(p, ignore_errors=True)
+                # ignore_errors hides what could not be removed: count only what is really gone
+                if os.path.lexists(p):
+                    kb = max(0, kb - du_kb(p))
             else:
                 p.unlink()
     except OSError:

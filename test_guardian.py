@@ -8,6 +8,7 @@ import json
 import os
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import guardian as g
@@ -3130,6 +3131,63 @@ class AutopilotTests(unittest.TestCase):
             self.assertEqual([c[0] for c in calls], ["safe-old", "safe"], "disk below 2x RAM: safe tier runs anyway")
         finally:
             scratch.census, scratch.reclaim = saved
+
+    def test_hygiene_treats_unknown_free_space_as_unknown_and_looks_again_for_open_apps(self):
+        import scratch
+        cfg = g.load_config(g.Path("/nonexistent"))
+        rows = [{"name": "Chrome caches", "tier": "safe", "mb": 100, "app": "Google Chrome", "paths": [], "method": "clear"}]
+        calls = []
+        saved = (scratch.census, scratch.reclaim)
+        scratch.census = lambda home=None: rows
+        scratch.reclaim = lambda tier, home=None, dry_run=True, running=frozenset(), rows=None: (
+            calls.append((tier, set(running))) or {"freed_mb": 0, "skipped": []})
+        try:
+            g.run_hygiene(cfg, {"mem_total_mb": 16384, "disk_free_gb": None}, running=set(), dry_run=True)
+            self.assertEqual([c[0] for c in calls], ["safe-old"], "free space unknown is not a full disk")
+            calls.clear()
+            g.run_hygiene(cfg, {"mem_total_mb": 16384, "disk_free_gb": 1}, running=set(), dry_run=True,
+                          running_now=lambda: {"Google Chrome"})
+            self.assertTrue(calls and all("Google Chrome" in r for _t, r in calls),
+                            "Chrome opened during the census: its caches are left alone")
+            calls.clear()
+
+            def broken():
+                raise OSError("ps failed")
+            g.run_hygiene(cfg, {"mem_total_mb": 16384, "disk_free_gb": 1}, running={"Claude"}, dry_run=True, running_now=broken)
+            self.assertTrue(calls and all("Claude" in r for _t, r in calls), "cannot look again: the first list still holds")
+        finally:
+            scratch.census, scratch.reclaim = saved
+
+    def test_an_unreadable_ledger_means_no_history_not_a_crash(self):
+        with mock.patch.object(g.Path, "read_text", side_effect=OSError(5, "Input/output error")):
+            self.assertEqual(g.read_ledger(), [])
+
+    def test_the_full_disk_access_probe_survives_an_io_error(self):
+        with mock.patch.object(g.Path, "is_dir", side_effect=OSError(5, "Input/output error")):
+            self.assertIsNone(g.full_access())
+
+    def test_a_diary_that_cannot_be_written_holds_events_and_writes_them_later(self):
+        saved = (g.LOG_DIR, g.EVENTS_PATH)
+        tmp = g.Path(tempfile.mkdtemp(dir=SANDBOX))
+        g.LOG_DIR, g.EVENTS_PATH = tmp, tmp / "events.jsonl"
+        g.UNWRITTEN.clear()
+        try:
+            real_open = g.Path.open
+
+            def full(self, *a, **k):
+                raise OSError(28, "No space left on device")
+            with mock.patch.object(g.Path, "open", full), mock.patch("sys.stderr"):
+                rec = g.log_event("error", error="disk full")
+            self.assertEqual(rec["kind"], "error")
+            self.assertEqual(len(g.UNWRITTEN), 1)
+            g.Path.open = real_open
+            g.log_event("note", text="room again")
+            kinds = [json.loads(l)["kind"] for l in g.EVENTS_PATH.read_text().splitlines()]
+            self.assertEqual(kinds, ["error", "note"], "the held event is written first, in order")
+            self.assertEqual(g.UNWRITTEN, [])
+        finally:
+            g.LOG_DIR, g.EVENTS_PATH = saved
+            g.UNWRITTEN.clear()
 
 
 
