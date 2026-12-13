@@ -5,6 +5,14 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## 1.4.8 (2026-12-13): a failed move says which file and which disk
+
+The first real move to a drive stopped with "[Errno 5] Input/output error" and nothing else.
+A move that fails now names the file and says whether this Mac could not read it or the drive
+could not write it, with what to try (plug the drive in directly, Disk Utility's First Aid, or
+leave that item out). The same wording is used when a second copy or a restore fails. Nothing
+about what is moved or kept changed: any error still leaves the original where it was.
+
 ## 1.4.7 (2026-12-13): the rest of Codex's second review
 
 From Codex's second review (log 5179), checked against the code:

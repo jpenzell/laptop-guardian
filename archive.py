@@ -18,6 +18,7 @@ copy is never deleted by guardian, not even on restore.
 
 Stdlib only. guardian.py owns the asking, the logging and the command line.
 """
+import errno
 import fcntl
 import hashlib
 import json
@@ -66,6 +67,58 @@ CWD_RE = re.compile(r'"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"')
 
 class ArchiveError(Exception):
     pass
+
+
+def _tag(e: OSError, path):
+    """A read or write that fails part-way through a file says only "Input/output error": give
+    it the file's name, so the message can say which file and which disk."""
+    if isinstance(e, OSError) and not e.filename:
+        e.filename = str(path)
+    return e
+
+
+def _under(path, top) -> bool:
+    if not path or not top:
+        return False
+    path, top = os.path.abspath(str(path)), os.path.abspath(str(top))
+    return path == top or path.startswith(top.rstrip(os.sep) + os.sep)
+
+
+def explain(e, mac=None, drive=None) -> str:
+    """An error in words a person can act on: which file, this Mac or the drive, and what to try.
+    `mac` is the folder or file being read on this Mac, `drive` the folder on the drive."""
+    if not isinstance(e, OSError):
+        return str(e)
+    where = e.filename
+    name = os.path.basename(str(where).rstrip(os.sep)) if where else ""
+    if _under(where, drive):
+        side = "drive"
+    elif _under(where, mac):
+        side = "mac"
+        if mac and os.path.abspath(str(where)) != os.path.abspath(str(mac)):
+            name = os.path.relpath(str(where), os.path.dirname(os.path.abspath(str(mac))))
+    else:
+        side = ""
+    if e.errno == errno.EIO:
+        if side == "drive":
+            return (f"the drive failed to read or write {name} (macOS error 5, \"input/output error\"). The "
+                    "drive may have slept, been unplugged or be failing: plug it straight into the Mac (not "
+                    "through a hub), run First Aid on it in Disk Utility, and try again")
+        if side == "mac":
+            return (f"this Mac could not read {name} (macOS error 5, \"input/output error\"). That file may "
+                    "be damaged, or held by iCloud or Dropbox and not downloaded. Open it once in Finder, run "
+                    "First Aid on Macintosh HD in Disk Utility, or leave it out and move the rest")
+        return ("macOS reported error 5 (\"input/output error\"): a disk failed to read or write"
+                + (f" {name}" if name else "") + ". Run First Aid in Disk Utility on the drive and on this Mac")
+    if e.errno == errno.ENOSPC:
+        return {"drive": "the drive is full", "mac": "this Mac's disk is full"}.get(
+            side, "a disk is full (no space left on device)")
+    if e.errno in (errno.ENOENT, errno.ENXIO, errno.ENODEV) and side == "drive":
+        return "the drive went away during the copy (unplugged or asleep); try again with it plugged in"
+    if e.errno in (errno.EACCES, errno.EPERM):
+        return (f"{'the drive' if side == 'drive' else 'macOS'} refused access to {name or 'a file'}"
+                + ("" if side == "drive" else "; Guardian may need Full Disk Access"))
+    return f"{e.strerror or e}" + (f" ({name})" if name else "")
 
 
 # Extended attributes that carry no data of their own: losing them on a round trip loses a
@@ -379,16 +432,40 @@ def _nocache(f):
 
 
 class _HashWriter:
-    def __init__(self, f):
-        self.f, self.h, self.n = f, hashlib.sha256(), 0
+    def __init__(self, f, path=None):
+        self.f, self.h, self.n, self.path = f, hashlib.sha256(), 0, path
 
     def write(self, b):
         self.h.update(b)
         self.n += len(b)
-        return self.f.write(b)
+        try:
+            return self.f.write(b)
+        except OSError as e:
+            raise _tag(e, self.path)
 
     def tell(self):
         return self.n
+
+
+class _Reader:
+    """A source file whose failed reads name the file."""
+    def __init__(self, f, path):
+        self.f, self.path = f, path
+
+    def read(self, *a):
+        try:
+            return self.f.read(*a)
+        except OSError as e:
+            raise _tag(e, self.path)
+
+    def readinto(self, b):
+        try:
+            return self.f.readinto(b)
+        except OSError as e:
+            raise _tag(e, self.path)
+
+    def __getattr__(self, name):         # seek, tell, close ... as the file has them
+        return getattr(self.f, name)
 
 
 def write_tar(src, tar_path) -> dict:
@@ -397,7 +474,7 @@ def write_tar(src, tar_path) -> dict:
     entries = 0
     with open(tar_path, "wb", buffering=4 * CHUNK) as raw:
         _nocache(raw)
-        hw = _HashWriter(raw)
+        hw = _HashWriter(raw, tar_path)
         with tarfile.open(fileobj=hw, mode="w", format=tarfile.PAX_FORMAT, copybufsize=CHUNK) as tar:
             for path, _st in walk_entries(src):
                 ti = tar.gettarinfo(path, arcname=os.path.relpath(path, base))
@@ -406,13 +483,16 @@ def write_tar(src, tar_path) -> dict:
                 if ti.isreg():
                     with open(path, "rb", buffering=0) as f:
                         _nocache(f)
-                        tar.addfile(ti, f)
+                        tar.addfile(ti, _Reader(f, path))
                 else:
                     tar.addfile(ti)
                 tar.members.clear()      # tarfile keeps a record per entry; a big folder has 500,000
                 entries += 1
-        raw.flush()
-        os.fsync(raw.fileno())
+        try:
+            raw.flush()
+            os.fsync(raw.fileno())
+        except OSError as e:
+            raise _tag(e, tar_path)
         _fcntl(raw, "F_FULLFSYNC", 51)
     return {"entries": entries, "bytes": hw.n, "sha256": hw.h.hexdigest()}
 
@@ -431,6 +511,7 @@ def _readn(f, n: int) -> bytes:
 def _same_content(tf, path: str) -> bool:
     with open(path, "rb", buffering=0) as f:
         _nocache(f)
+        f = _Reader(f, path)
         while True:
             a, b = _readn(tf, CHUNK), _readn(f, CHUNK)
             if a != b:
@@ -449,7 +530,7 @@ def verify_tar(src, tar_path) -> dict:
     try:
         with open(tar_path, "rb", buffering=4 * CHUNK) as raw:
             _nocache(raw)
-            with tarfile.open(fileobj=raw, mode="r:") as tar:
+            with tarfile.open(fileobj=_Reader(raw, tar_path), mode="r:") as tar:
                 for path, st in walk_entries(src):
                     arc = os.path.relpath(path, base)
                     m = tar.next()
@@ -473,7 +554,8 @@ def verify_tar(src, tar_path) -> dict:
                 if extra is not None:
                     return {"ok": False, "entries": n, "why": f"the copy has an extra entry: {extra.name}"}
     except (OSError, tarfile.TarError, ArchiveError) as e:
-        return {"ok": False, "entries": n, "why": f"could not be read back ({e})"}
+        why = explain(e, mac=src, drive=os.path.dirname(os.path.abspath(str(tar_path))))
+        return {"ok": False, "entries": n, "why": f"could not be read back ({why})"}
     return {"ok": True, "entries": n, "why": ""}
 
 
@@ -631,7 +713,9 @@ def archive_one(cand: dict, folder: Path, manifest=None, restore_hint: str = "gu
                     leftover.unlink()
                 except OSError:
                     pass
-        res["why"] = str(e)
+        res["why"] = explain(e, mac=src, drive=folder)
+        if isinstance(e, OSError):
+            res["error"] = repr(e)
         return res
     row = {"ts": datetime.now().isoformat(timespec="seconds"), "host": host or HOST, "kind": "archived",
            "name": src.name, "source": str(src), "root": cand.get("root", str(src.parent)),
@@ -769,7 +853,7 @@ def copy_archive(row: dict, dest_root, manifest=None, same_disk=None) -> dict:
                 part.unlink()
             except OSError:
                 pass
-        res["why"] = str(e)
+        res["why"] = explain(e, drive=dest.parent)
         return res
     _append(manifest, {"ts": datetime.now().isoformat(timespec="seconds"), "host": row.get("host", HOST),
                        "kind": "second", "name": row["name"], "archive": str(src), "copy": str(dest),
@@ -843,7 +927,7 @@ def restore(row: dict, manifest=None, keep_free_mb: int = 2048, source: str = No
             if tmp.exists():
                 force_rmtree(tmp)
     except (OSError, tarfile.TarError, ArchiveError) as e:
-        res["why"] = str(e)
+        res["why"] = explain(e, mac=parent, drive=tar_path.parent)
         return res
     _append(manifest, {"ts": datetime.now().isoformat(timespec="seconds"), "host": row.get("host", HOST),
                        "kind": "restored", "name": row["name"], "source": str(target), "archive": row["archive"],

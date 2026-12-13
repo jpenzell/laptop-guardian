@@ -346,8 +346,16 @@ class CopyTests(Base):
         age_tree(src, 40)
 
         def no_room(s, t):
-            raise OSError(28, "No space left on device")
-        kept("No space left", write_tar=no_room)
+            raise OSError(28, "No space left on device", str(t))
+        kept("the drive is full", write_tar=no_room)
+
+        def drive_fails(s, t):                       # a write that fails part-way names no file
+            raise archive._tag(OSError(5, "Input/output error"), t)
+        kept("the drive failed to read or write", write_tar=drive_fails)
+
+        def mac_fails(s, t):
+            raise archive._tag(OSError(5, "Input/output error"), Path(s) / "sub" / "a.txt")
+        kept("this Mac could not read " + os.path.join(src.name, "sub", "a.txt"), write_tar=mac_fails)
         real_stat = archive.tree_stat
         kept("in the cloud", tree_stat=lambda p: dict(real_stat(p), dataless=2))
         # measured an hour ago, changed since
@@ -541,3 +549,35 @@ class CopyTests(Base):
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
+
+
+class ExplainTests(unittest.TestCase):
+    """Errno 5 on the first real move said only "[Errno 5] Input/output error"."""
+
+    def test_a_read_that_fails_part_way_names_the_file(self):
+        class Bad:
+            def read(self, *a):
+                raise OSError(5, "Input/output error")
+        with self.assertRaises(OSError) as c:
+            archive._Reader(Bad(), "/Users/x/Documents/Codex/proj/big.bin").read(10)
+        self.assertEqual(c.exception.filename, "/Users/x/Documents/Codex/proj/big.bin")
+
+    def test_a_write_that_fails_names_the_drive_file(self):
+        class Bad:
+            def write(self, b):
+                raise OSError(5, "Input/output error")
+        with self.assertRaises(OSError) as c:
+            archive._HashWriter(Bad(), "/Volumes/P/Guardian Archive/proj.tar.partial").write(b"x")
+        self.assertEqual(c.exception.filename, "/Volumes/P/Guardian Archive/proj.tar.partial")
+
+    def test_says_which_disk(self):
+        mac, drive = "/Users/x/Documents/Codex/proj", "/Volumes/P/Guardian Archive/x"
+        on_mac = archive.explain(OSError(5, "Input/output error", mac + "/sub/a.txt"), mac, drive)
+        self.assertIn("this Mac could not read proj/sub/a.txt", on_mac)
+        self.assertIn("error 5", on_mac)
+        on_drive = archive.explain(OSError(5, "Input/output error", drive + "/proj.tar.partial"), mac, drive)
+        self.assertIn("the drive failed", on_drive)
+        self.assertIn("Disk Utility", on_drive)
+        self.assertIn("error 5", archive.explain(OSError(5, "Input/output error")))
+        self.assertEqual(archive.explain(archive.ArchiveError("it changed")), "it changed")
+        self.assertNotIn("/Users", on_mac)       # the window shows a name, not the whole path

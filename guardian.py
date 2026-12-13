@@ -45,7 +45,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "1.4.7"
+VERSION = "1.4.8"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -4675,7 +4675,8 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
                 res = free_space_move(cfg, menu, picked, everything)
             except Exception as e:      # the dialog must hear how it ended, whatever happened
                 log_event("error", error=repr(e), job="free_space_move", where=error_where(e))
-                res = {"text": f"The move stopped with an error ({e.__class__.__name__}: {str(e)[:120]}). "
+                import archive
+                res = {"text": f"The move stopped: {archive.explain(e)[:300]}. "
                                "Nothing was removed from this Mac.", "moved": [], "ok": False}
             say(res["text"], ok=res["ok"])
             free_space_reshow(cfg, menu, res["text"], res["ok"])
