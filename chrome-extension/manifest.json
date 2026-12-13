@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Guardian for Chrome",
-  "version": "0.4.0",
-  "description": "Puts tabs you are done with to sleep, parks tabs untouched for days into a bookmark folder, and steps aside when the Mac is struggling. Nothing is lost.",
+  "version": "0.5.0",
+  "description": "Puts tabs you are done with to sleep, never one with unsent typing, and steps aside when Guardian says the Mac is struggling.",
   "permissions": [
     "tabs",
     "storage",
@@ -14,10 +14,16 @@
   },
   "content_scripts": [
     {
-      "matches": ["http://*/*", "https://*/*"],
-      "js": ["content.js"],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle",
-      "all_frames": false
+      "all_frames": true,
+      "match_origin_as_fallback": true
     }
   ],
   "action": {

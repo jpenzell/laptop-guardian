@@ -16,7 +16,7 @@
 </head>
 <body>
   <h1>Guardian for Chrome</h1>
-  <p class="muted">Tabs you have not looked at for a while go to sleep (they stay in the tab strip and reload when clicked). Tabs you have not touched in days get parked into a bookmark folder called "Guardian Parked", then closed. Nothing is ever lost.</p>
+  <p class="muted">Tabs you have not looked at for a while go to sleep (they stay in the tab strip and reload when clicked). A tab with something typed and not sent is never put to sleep. If you turn on parking below, tabs you have not touched in days are also saved into a bookmark folder called "Guardian Parked", then closed.</p>
 
   <fieldset>
     <legend>Basic</legend>
@@ -25,6 +25,8 @@
     <label><input type="radio" name="level" value="aggressive"> Aggressive: sleep after 20 minutes, park after 1 day</label>
   </fieldset>
 
+  <label><input type="checkbox" id="parkEnabled"> Park tabs untouched for days: save each into the "Guardian Parked"
+    bookmark folder, then close it (off unless you turn it on)</label>
   <label><input type="checkbox" id="stepAside"> Step aside when the Mac is struggling: if Guardian reports it and you are
     not in Chrome, put background tabs to sleep at once (never pinned, playing, grouped or never-touch tabs)</label>
   <label><input type="checkbox" id="advanced"> Show advanced settings</label>

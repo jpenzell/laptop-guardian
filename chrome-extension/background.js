@@ -4,10 +4,13 @@
 //   * SLEEP  tabs idle longer than `sleepAfterMin`  (chrome.tabs.discard: the tab stays in
 //            the strip, memory is freed, it reloads when you click it)
 //   * PARK   tabs idle longer than `parkAfterHours` (bookmark it under
-//            "Guardian Parked / <date>", then close it)
+//            "Guardian Parked / <date>", then close it). Off unless you turn it on.
 // Never: the active tab in each window, pinned tabs, tabs playing sound, tabs on the
-// never-touch list (claude.ai and chatgpt.com by default: a conversation may be mid-run), or
-// a tab where something was typed into a form and not sent (content.js reports those).
+// never-touch list (claude.ai and chatgpt.com by default: a conversation may be mid-run),
+// a tab where something was typed into a form and not sent (content.js reports those, from
+// every frame), or a tab content.js has never reported from at all ("unwatched": open since
+// before the extension was added, or on a site whose access you withheld), since nobody could
+// tell whether something typed there would be lost.
 //
 // Idle = time since the tab was last in front: the later of Chrome's tab.lastAccessed (when
 // it was last switched TO, Chrome 121+) and the last sweep that saw it active.
@@ -17,6 +20,7 @@ const DEFAULTS = {
   level: "normal",            // basic mode: gentle | normal | aggressive
   sleepAfterMin: 60,          // advanced overrides
   parkAfterHours: 72,
+  parkEnabled: false,         // closing tabs (into bookmarks) only when you turn it on
   neverTouch: ["claude.ai", "chatgpt.com", "chat.openai.com", "meet.google.com", "zoom.us", "mail.google.com", "calendar.google.com"],
   parkFolderName: "Guardian Parked",
   advanced: false,
@@ -59,7 +63,8 @@ function dayKey(d = new Date()) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-function untouchable(tab, settings, dirty = {}) {
+// `watched` is { [tabId]: true } for tabs content.js said hello from; null skips that rule.
+function untouchable(tab, settings, dirty = {}, watched = null) {
   if (!tab.url || !/^https?:/.test(tab.url)) return "internal";
   if (tab.active) return "active";
   if (tab.incognito) return "private";   // a private tab's address must never end up in bookmarks
@@ -67,26 +72,49 @@ function untouchable(tab, settings, dirty = {}) {
   if (tab.audible) return "audible";
   const h = hostOf(tab.url);
   if (settings.neverTouch.some(e => { const d = siteOf(e); return d && (h === d || h.endsWith("." + d)); })) return "never-touch";
-  if (dirty[tab.id]) return "unsaved-form";   // sleeping or parking it would throw the typed text away
+  if (isDirty(dirty[tab.id])) return "unsaved-form";   // sleeping or parking it would throw the typed text away
+  // A tab already asleep holds nothing typed (it reloads from scratch); any other tab must have
+  // been seen by content.js, or nobody knows whether it holds a draft.
+  if (watched && !tab.discarded && !watched[tab.id]) return "unwatched";
   return null;
 }
 
-// Tabs with text typed into a form and not sent, as reported by content.js: { [tabId]: true }.
-// Session storage, like seenActive: it survives worker restarts and is dropped, with the tab
-// ids, when Chrome quits. Writes are queued so two tabs reporting at once cannot lose one.
-let dirtyWriting = Promise.resolve();
-function setDirty(tabId, dirty) {
-  const run = dirtyWriting.then(async () => {
-    const { dirtyTabs = {} } = await chrome.storage.session.get("dirtyTabs");
-    if (dirty) dirtyTabs[tabId] = true; else delete dirtyTabs[tabId];
-    await chrome.storage.session.set({ dirtyTabs });
+// What content.js reported, in session storage like seenActive: it survives worker restarts and
+// is dropped, with the tab ids, when Chrome quits. Writes are queued so two tabs (or two frames)
+// reporting at once cannot lose one.
+//   dirtyTabs:   { [tabId]: { [frameId]: true } }  frames with text typed and not sent
+//   watchedTabs: { [tabId]: true }                 tabs whose page content.js runs in
+let sessionWriting = Promise.resolve();
+function sessionUpdate(key, change) {
+  const run = sessionWriting.then(async () => {
+    const got = await chrome.storage.session.get(key);
+    const v = got[key] || {};
+    change(v);
+    await chrome.storage.session.set({ [key]: v });
   });
-  dirtyWriting = run.catch(() => {});
+  sessionWriting = run.catch(() => {});
   return run;
 }
+const isDirty = frames => !!frames && (frames === true || Object.keys(frames).length > 0);
+function setDirty(tabId, dirty, frameId = 0) {
+  return sessionUpdate("dirtyTabs", d => {
+    const frames = d[tabId] && d[tabId] !== true ? d[tabId] : {};
+    if (dirty) frames[frameId] = true; else delete frames[frameId];
+    if (Object.keys(frames).length) d[tabId] = frames; else delete d[tabId];
+  });
+}
+function forgetTab(tabId) {   // closed, or loading a new page: nothing typed, and not yet watched
+  return Promise.all([sessionUpdate("dirtyTabs", d => { delete d[tabId]; }),
+                      sessionUpdate("watchedTabs", w => { delete w[tabId]; })]);
+}
+function setWatched(tabId) { return sessionUpdate("watchedTabs", w => { w[tabId] = true; }); }
 async function dirtyTabs() {
   const { dirtyTabs = {} } = await chrome.storage.session.get("dirtyTabs");
   return dirtyTabs;
+}
+async function watchedTabs() {
+  const { watchedTabs = {} } = await chrome.storage.session.get("watchedTabs");
+  return watchedTabs;
 }
 
 // bookmarks.search() returns bookmarks as well as folders: a plain bookmark the user titled
@@ -121,10 +149,10 @@ const VERSION = (() => { try { return chrome.runtime.getManifest().version; } ca
 async function census(settings, now) {
   const tabs = await chrome.tabs.query({});
   const { seenActive = {} } = await chrome.storage.session.get("seenActive");
-  const dirty = await dirtyTabs();
+  const dirty = await dirtyTabs(), watched = await watchedTabs();
   const c = { tabs: tabs.length };
   for (const tab of tabs) {
-    let why = tab.discarded ? "asleep" : untouchable(tab, settings, dirty);
+    let why = tab.discarded ? "asleep" : untouchable(tab, settings, dirty, watched);
     if (!why && tab.groupId !== undefined && tab.groupId !== -1) why = "grouped";
     if (!why && tab.status === "loading") why = "loading";
     if (!why) {
@@ -230,18 +258,18 @@ async function sweepOnce(overrides) {
     else if (seenActive[tab.id]) seen[tab.id] = seenActive[tab.id];
   }
   await chrome.storage.session.set({ seenActive: seen });
-  const dirty = await dirtyTabs();
+  const dirty = await dirtyTabs(), watched = await watchedTabs();
   let folderId = null;
   for (const tab of tabs) {
     stats.looked++;
-    let why = untouchable(tab, settings, dirty);
+    let why = untouchable(tab, settings, dirty, watched);
     // Stepping aside is done in a hurry, so it is more careful: a tab in a group was put there
     // by you or by an agent that may be working in it, and a tab still loading is in use.
     if (!why && aside && tab.groupId !== undefined && tab.groupId !== -1) why = "grouped";
     if (!why && aside && tab.status === "loading") why = "loading";
     if (why) { stats.skipped[why] = (stats.skipped[why] || 0) + 1; continue; }
     const idleMin = (now - Math.max(tab.lastAccessed || now, seen[tab.id] || 0)) / 60000;
-    if (!aside && idleMin >= settings.parkAfterHours * 60) {
+    if (!aside && settings.parkEnabled && idleMin >= settings.parkAfterHours * 60) {
       try {
         folderId = folderId || await parkFolder(settings);
         await chrome.bookmarks.create({ parentId: folderId, title: tab.title || tab.url, url: tab.url });
@@ -284,16 +312,19 @@ chrome.alarms.onAlarm.addListener(a => {
 });
 chrome.tabs.onCreated.addListener(updateBadge);
 chrome.tabs.onRemoved.addListener(updateBadge);
-// A closed tab, or one navigating to a new page, has no unsaved text any more.
-chrome.tabs.onRemoved.addListener(tabId => { setDirty(tabId, false); });
-chrome.tabs.onUpdated.addListener((tabId, info) => { if (info && info.status === "loading") setDirty(tabId, false); });
+// A closed tab, or one navigating to a new page, has no unsaved text any more; the new page
+// says hello again once content.js runs in it (and never does where it cannot run).
+chrome.tabs.onRemoved.addListener(tabId => { forgetTab(tabId); });
+chrome.tabs.onUpdated.addListener((tabId, info) => { if (info && info.status === "loading") forgetTab(tabId); });
 // Every message gets an answer, {error} included: a popup waiting on one must never hang.
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   const answer = p => { p.then(reply, e => reply({ error: (e && e.message) || String(e) })); return true; };
   if (msg && msg.type === "sweep") return answer(runSweep(msg.overrides || {}));
   if (msg && msg.type === "badge") return answer(updateBadge().then(() => true));
   if (msg && msg.type === "pulse") return answer(pulse(msg.overrides || {}));
-  if (msg && msg.type === "dirty" && sender && sender.tab) return answer(setDirty(sender.tab.id, !!msg.dirty).then(() => true));
+  if (msg && msg.type === "dirty" && sender && sender.tab) return answer(setDirty(sender.tab.id, !!msg.dirty, sender.frameId || 0).then(() => true));
+  // Only the page itself (frame 0) vouches for the tab: an iframe running is not the page running.
+  if (msg && msg.type === "hello" && sender && sender.tab && !sender.frameId) return answer(setWatched(sender.tab.id).then(() => true));
 });
 
 self.runSweep = runSweep;

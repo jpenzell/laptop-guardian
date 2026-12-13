@@ -74,7 +74,10 @@ const DIR = (() => {
 const clone = v => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
 const tick = async (n = 2) => { for (let i = 0; i < n; i++) await null; };
 
-function makeChrome({ tabs = [], sync = {}, local = {}, session = {}, bookmarks = [] } = {}) {
+// `parking`: the user turned parking on (it is off by default; most cases test it).
+// `watchAll`: every tab's page has content.js running and said hello (as a fresh tab would).
+function makeChrome({ tabs = [], sync = {}, local = {}, session = {}, bookmarks = [], parking = true, watchAll = true } = {}) {
+  if (parking) sync = { parkEnabled: true, ...sync };
   const ops = [];   // every state-changing API call, in the order it took effect
   const state = {
     tabs: tabs.map(t => ({ ...t })),
@@ -114,7 +117,11 @@ function makeChrome({ tabs = [], sync = {}, local = {}, session = {}, bookmarks 
     restartWorker() { for (const e of events) e.listeners.length = 0; },   // a new worker registers its listeners again
     tabs: {
       onCreated, onRemoved, onUpdated,
-      async query() { await tick(); return state.tabs.map(clone); },
+      async query() {
+        await tick();
+        if (watchAll) { const w = chrome.storage.session.data.watchedTabs || (chrome.storage.session.data.watchedTabs = {}); for (const t of state.tabs) w[t.id] = true; }
+        return state.tabs.map(clone);
+      },
       async get(id) { await tick(); const t = state.tabs.find(x => x.id === id); if (!t) throw new Error("No tab with id: " + id); return clone(t); },
       async discard(id) {
         await tick();
@@ -195,13 +202,16 @@ function timers(fireAtOnce = false) {
 const noTimers = () => { const t = timers(); return { setTimeout: t.setTimeout, clearTimeout: t.clearTimeout }; };
 
 // A page for content.js: what it listens to on document/window, and what it sent.
-function makePage() {
+function makePage({ top = true } = {}) {
   const handlers = {};
   const on = (t, f) => { handlers[t] = f; };
   const sent = [];
   const chrome = { runtime: { sendMessage(m) { sent.push(clone(m)); return Promise.resolve(); } } };
   const el = (tagName, extra = {}) => ({ tagName, ...extra });
-  return { sent, chrome, el, document: { addEventListener: on }, window: { addEventListener: on },
+  const document = { addEventListener: on, visibilityState: "visible" };
+  const window = { addEventListener: on };
+  window.top = top ? window : {};
+  return { sent, chrome, el, document, window,
            fire: (type, target) => handlers[type] && handlers[type]({ type, target }) };
 }
 
@@ -558,26 +568,29 @@ test("unsaved form: closing the tab, or navigating it to a new page, forgets the
   await c.tabs.remove(d.id); await tick(40);                                      // d closed by the user
   const stats = await bg.runSweep();
   eq([fate(c, a), fate(c, b), stats.skipped["unsaved-form"]], ["asleep", "untouched", 1], "fates");
-  eq(c.storage.session.data.dirtyTabs, { [b.id]: true }, "only b is remembered");
+  eq(c.storage.session.data.dirtyTabs, { [b.id]: { 0: true } }, "only b is remembered");
 });
 
 test("unsaved form: the dirty message is answered, and a message with no tab (not from a page) is ignored", async () => {
   const c = makeChrome({ tabs: [front()] });
   boot(c);
   let answer; c.runtime.onMessage.fire({ type: "dirty", dirty: true }, { tab: { id: 5 } }, r => { answer = r; }); await tick(40);
-  eq([answer, c.storage.session.data.dirtyTabs], [true, { 5: true }], "from a page");
+  eq([answer, c.storage.session.data.dirtyTabs], [true, { 5: { 0: true } }], "from a page");
   const r = c.runtime.onMessage.fire({ type: "dirty", dirty: true }, {}, () => {}); await tick(40);
-  eq([r, c.storage.session.data.dirtyTabs], [[undefined], { 5: true }], "from nowhere");
+  eq([r, c.storage.session.data.dirtyTabs], [[undefined], { 5: { 0: true } }], "from nowhere");
 });
 
 test("content script: typing marks the page dirty once; sending the form or leaving the page clears it; ticking a box does not count", async () => {
   const p = makePage();
   boot(p.chrome, "content.js", { document: p.document, window: p.window });
+  eq(p.sent, [{ type: "hello" }], "the page says it is watched");
+  p.sent.length = 0;
   p.fire("input", p.el("INPUT", { type: "checkbox" })); p.fire("input", p.el("SELECT")); p.fire("input", p.el("INPUT", { type: "submit" }));
   eq(p.sent, [], "a tick or a pick is not unsaved text");
-  p.fire("input", p.el("TEXTAREA")); p.fire("input", p.el("TEXTAREA")); p.fire("input", p.el("INPUT", { type: "text" }));
+  const form = p.el("FORM");
+  p.fire("input", p.el("TEXTAREA", { form })); p.fire("input", p.el("TEXTAREA", { form })); p.fire("input", p.el("INPUT", { type: "text", form }));
   eq(p.sent, [{ type: "dirty", dirty: true }], "dirty, said once");
-  p.fire("submit", p.el("FORM"));
+  p.fire("submit", form);
   eq(p.sent.length, 2); eq(p.sent[1], { type: "dirty", dirty: false }, "sent: clean");
   p.fire("input", p.el("DIV", { isContentEditable: true })); p.fire("input", p.el("INPUT", {}));   // no type = text
   eq(p.sent.length, 3); eq(p.sent[2], { type: "dirty", dirty: true }, "edited again");
@@ -587,6 +600,76 @@ test("content script: typing marks the page dirty once; sending the form or leav
   eq(p.sent.length, 4, "already clean: nothing more to say");
   const src = readFile(DIR + "/content.js");
   assert(!/\.value|innerText|textContent|location\./.test(src), "content.js never reads what was typed or where");
+});
+
+test("content script: sending one form keeps a draft in another form, or outside any form; a reset form counts as sent", async () => {
+  const p = makePage();
+  boot(p.chrome, "content.js", { document: p.document, window: p.window });
+  p.sent.length = 0;
+  const search = p.el("FORM"), letter = p.el("FORM");
+  p.fire("input", p.el("TEXTAREA", { form: letter }));
+  p.fire("input", p.el("INPUT", { type: "search", form: search }));
+  p.fire("submit", search);
+  eq(p.sent, [{ type: "dirty", dirty: true }], "the search was sent, the letter is still unsent");
+  p.fire("input", p.el("DIV", { isContentEditable: true }));   // a chat box: no form at all
+  p.fire("reset", letter);
+  p.fire("submit", p.el("FORM"));                                // some other form nobody typed in
+  eq(p.sent, [{ type: "dirty", dirty: true }], "the chat box draft still counts");
+  p.fire("pagehide");
+  eq(p.sent, [{ type: "dirty", dirty: true }, { type: "dirty", dirty: false }], "gone with the page");
+});
+
+test("content script: in an embedded frame it reports typing, but does not vouch for the tab; leaving the tab says hello again", async () => {
+  const f = makePage({ top: false });
+  boot(f.chrome, "content.js", { document: f.document, window: f.window });
+  f.fire("input", f.el("DIV", { isContentEditable: true }));
+  eq(f.sent, [{ type: "dirty", dirty: true }], "an iframe editor: dirty, no hello");
+  const p = makePage();
+  boot(p.chrome, "content.js", { document: p.document, window: p.window });
+  p.document.visibilityState = "hidden"; p.fire("visibilitychange");
+  p.document.visibilityState = "visible"; p.fire("visibilitychange");
+  eq(p.sent, [{ type: "hello" }, { type: "hello" }], "hello at start and on leaving the tab, not on coming back");
+});
+
+test("unsaved text in any frame keeps the tab awake; it is clear only once every frame is", async () => {
+  at(BASE);
+  const a = tab("https://a.example/a", 2 * HOUR);
+  const c = makeChrome({ tabs: [front(), a] });
+  const bg = boot(c);
+  const say = (frameId, dirty) => c.runtime.onMessage.fire({ type: "dirty", dirty }, { tab: { id: a.id }, frameId }, () => {});
+  say(3, true); say(0, true); await tick(60);
+  say(0, false); await tick(40);
+  eq([(await bg.runSweep()).skipped["unsaved-form"], fate(c, a)], [1, "untouched"], "the embedded editor still has a draft");
+  say(3, false); await tick(40);
+  at(clock.t + 5 * MIN);
+  await bg.runSweep();
+  eq(fate(c, a), "asleep", "every frame clear");
+});
+
+test("unwatched: a tab content.js never reported from is left alone, asleep or not; a hello from the page (not an iframe) makes it fair game", async () => {
+  at(BASE);
+  const a = tab("https://a.example/a", 2 * HOUR), b = tab("https://a.example/b", 2 * HOUR), old = tab("https://a.example/old", 30 * DAY);
+  const napping = tab("https://a.example/napping", 30 * DAY, { discarded: true });
+  const c = makeChrome({ tabs: [front(), a, b, old, napping], watchAll: false });
+  const bg = boot(c);
+  c.runtime.onMessage.fire({ type: "hello" }, { tab: { id: a.id }, frameId: 0 }, () => {});
+  c.runtime.onMessage.fire({ type: "hello" }, { tab: { id: b.id }, frameId: 2 }, () => {});   // only an iframe
+  await tick(60);
+  const stats = await bg.runSweep();
+  eq([fate(c, a), fate(c, b), fate(c, old), stats.skipped.unwatched], ["asleep", "untouched", "untouched", 2], "only the watched tab sleeps");
+  eq(fate(c, napping), "closed", "a tab already asleep holds nothing typed: it can be parked");
+  c.tabs.onUpdated.fire(a.id, { status: "loading" }, {}); await tick(40);
+  eq(c.storage.session.data.watchedTabs[a.id], undefined, "a new page in the tab has to say hello again");
+});
+
+test("parking is off unless turned on: a tab idle for a month only sleeps", async () => {
+  at(BASE);
+  const old = tab("https://a.example/old", 30 * DAY);
+  const c = makeChrome({ tabs: [front(), old], parking: false });
+  const bg = boot(c);
+  eq((await bg.getSettings()).parkEnabled, false, "default");
+  const stats = await bg.runSweep();
+  eq([fate(c, old), stats.parked, c.ops.filter(o => o.op.startsWith("bookmarks")).length], ["asleep", 0, 0], "slept, nothing bookmarked or closed");
 });
 
 // ============================== counts ======================================================
@@ -824,6 +907,7 @@ test("popup: 'Tidy up now' never sticks on 'Tidying…': a sweep that throws, no
   // 1. the worker throws: it answers {error}, the popup says so and the button comes back
   const c1 = makeChrome({ tabs: [front(), tab("https://a.example/1", 2 * HOUR)] });
   boot(c1);
+  const realGet = c1.storage.session.get;
   c1.storage.session.get = async () => { throw new Error("session storage is on fire"); };   // popup.js itself never touches it
   const reply = await c1.runtime.sendMessage({ type: "sweep" });
   eq(reply, { error: "session storage is on fire" }, "the worker answers with the error");
@@ -847,7 +931,7 @@ test("popup: 'Tidy up now' never sticks on 'Tidying…': a sweep that throws, no
   eq([text(d3, "sweep"), text(d3, "error"), d3.els.sweep.disabled], ["Tidy up now", "Could not tidy up: no answer after 20 seconds", false], "after the guard");
   eq(t3.set.map(x => x.ms), [20000], "one guard of 20 s");
   // 4. and after any of those, the next click works
-  c1.storage.session.get = makeChrome().storage.session.get;
+  c1.storage.session.get = realGet;
   await d1.els.sweep.handlers.click(); await tick(40);
   eq([text(d1, "sweep"), text(d1, "error")], ["Done: 1 to sleep, 0 parked", ""], "next click");
 });
@@ -884,8 +968,9 @@ test("manifest: MV3, files exist, and every chrome.* API the code calls is cover
   eq(m.manifest_version, 3, "manifest_version");
   const files = [m.background.service_worker, m.action.default_popup, m.options_page, "popup.js", "options.js", ...m.content_scripts.flatMap(cs => cs.js)];
   for (const f of files) assert(readFile(DIR + "/" + f).length > 0, "missing file " + f);
-  eq(m.content_scripts, [{ matches: ["http://*/*", "https://*/*"], js: ["content.js"], run_at: "document_idle", all_frames: false }],
-     "content.js runs on web pages only, top frame only, once the page is idle");
+  eq(m.content_scripts, [{ matches: ["http://*/*", "https://*/*"], js: ["content.js"], run_at: "document_idle", all_frames: true, match_origin_as_fallback: true }],
+     "content.js runs on web pages only, in every frame (about:blank editors included), once the page is idle");
+  assert(m.description.length <= 132 && !/nothing is lost/i.test(m.description), "the store allows 132 characters, and promises nothing it cannot keep");
   assert(!m.permissions.includes("scripting") && !m.host_permissions.some(h => /\*/.test(h.split("//")[1].split("/")[0])),
          "no scripting permission and no host permission on the web is needed for a declared content script");
   const needs = { tabs: "tabs", bookmarks: "bookmarks", storage: "storage", alarms: "alarms" }, free = ["runtime", "action", "windows"];

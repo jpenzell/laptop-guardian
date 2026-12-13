@@ -3890,7 +3890,9 @@ def chrome_tabs_phrase(counts) -> str:
     held = [("active", "in front"), ("grouped", "in a tab group"), ("never-touch", "on the never-touch list"),
             ("pinned", "pinned"), ("audible", "playing sound"), ("loading", "loading"),
             ("recent", "used in the last few minutes"), ("ready", "idle and about to sleep"),
-            ("private", "private"), ("internal", "Chrome's own pages")]
+            ("private", "private"), ("internal", "Chrome's own pages"),
+            ("unsaved-form", "holding unsent typing"),
+            ("unwatched", "open since before the extension was added, or on sites it may not read")]
     awake = [f"{counts[k]} {label}" for k, label in held if counts.get(k)]
     return (f"{counts.get('asleep', 0)} of its {counts['tabs']} tabs are already asleep"
             + (f"; awake: {', '.join(awake)}." if awake else "."))

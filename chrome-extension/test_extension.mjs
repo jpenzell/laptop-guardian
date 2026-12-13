@@ -35,6 +35,19 @@ const server = http.createServer((req, res) => {
     </script>`);
     return;
   }
+  // /embedded: the draft is in an editor inside an about:blank-style iframe (srcdoc), as many
+  // rich editors are. /twoforms: a letter is typed in one form, then a search form is sent.
+  if (req.url === "/embedded") {
+    res.end(`<title>/embedded</title><h1>/embedded</h1><iframe srcdoc="<div contenteditable id=e></div><script>let n=0;const iv=setInterval(()=>{document.getElementById('e').dispatchEvent(new Event('input',{bubbles:true}));if(++n>20)clearInterval(iv);},300);<\/script>"></iframe>`);
+    return;
+  }
+  if (req.url === "/twoforms") {
+    res.end(`<title>/twoforms</title><form id=letter><textarea id=t></textarea></form><form id=search><input id=q></form><script>
+      let n = 0; const iv = setInterval(() => { document.getElementById("t").dispatchEvent(new Event("input", { bubbles: true }));
+        if (++n > 12) { clearInterval(iv); const f = document.getElementById("search"); f.addEventListener("submit", e => e.preventDefault()); f.requestSubmit(); } }, 300);
+    </script>`);
+    return;
+  }
   res.end(`<title>${req.url}</title><h1>${req.url}</h1>`);
 });
 await new Promise(r => server.listen(0, "127.0.0.1", r));
@@ -101,7 +114,7 @@ const s1 = await evalInWorker(async ({ A, NEVER, now, overrides }) => {
   for (const u of urls) ids.push((await chrome.tabs.create({ url: u, active: false })).id);
   await chrome.tabs.update(ids[0], { active: true });
   await new Promise(r => setTimeout(r, 2500));
-  const stats = await self.runSweep({ now, parkAfterHours: 100, sleepAfterMin: 1, ...overrides });
+  const stats = await self.runSweep({ now, parkEnabled: true, parkAfterHours: 100, sleepAfterMin: 1, ...overrides });
   const tabs = (await chrome.tabs.query({})).map(t => ({ url: t.url, active: t.active, discarded: t.discarded }));
   const [root] = await chrome.bookmarks.search({ title: "Guardian Parked" });
   const tree = root ? await chrome.bookmarks.getSubTree(root.id) : [];
@@ -120,24 +133,33 @@ const day = s1.tree[0]?.children?.find(c => !c.url);
 check(day && day.children.length === 3 && day.children.every(b => b.url.startsWith(A)),
       "parked bookmarks should sit in a dated folder with their URLs");
 
-// Sweep 2: only sleep (discard), no park. The /form tab has unsaved text (content.js reported
-// it): it must be skipped as "unsaved-form" and stay awake.
+// Sweep 2: only sleep (discard), and parking is off (the default): nothing is closed however
+// old. The /form, /embedded and /twoforms tabs have unsaved text (content.js reported it, from
+// the iframe for /embedded, and sending the search form on /twoforms did not clear the letter):
+// they must be skipped as "unsaved-form" and stay awake.
 const s2 = await evalInWorker(async ({ A, now, overrides }) => {
   const t = await chrome.tabs.create({ url: `${A}/sleepy`, active: false });
   const f = await chrome.tabs.create({ url: `${A}/form`, active: false });
-  await new Promise(r => setTimeout(r, 3500));
+  const e = await chrome.tabs.create({ url: `${A}/embedded`, active: false });
+  const w = await chrome.tabs.create({ url: `${A}/twoforms`, active: false });
+  await new Promise(r => setTimeout(r, 5000));
   const { dirtyTabs } = await chrome.storage.session.get("dirtyTabs");
-  const stats = await self.runSweep({ now, parkAfterHours: 10000, sleepAfterMin: 1, ...overrides });
+  const stats = await self.runSweep({ now, parkAfterHours: 1, sleepAfterMin: 1, ...overrides });
   const tab = await chrome.tabs.get(t.id), form = await chrome.tabs.get(f.id);
+  const emb = await chrome.tabs.get(e.id), two = await chrome.tabs.get(w.id);
   const { daily } = await chrome.storage.local.get("daily");
-  return { stats, sleepyDiscarded: tab.discarded, sleepyUrl: tab.url, formDiscarded: form.discarded, formUrl: form.url, dirtyTabs, daily };
+  return { stats, sleepyDiscarded: tab.discarded, sleepyUrl: tab.url, formDiscarded: form.discarded, formUrl: form.url,
+           embDiscarded: emb.discarded, twoDiscarded: two.discarded, dirtyTabs, daily };
 }, { A, now: future, overrides });
 check(s2.stats.slept >= 1, `expected >=1 slept, got ${s2.stats.slept}`);
 check(s2.sleepyDiscarded === true, "the idle tab should be discarded (asleep) but still present");
 check(s2.sleepyUrl.endsWith("/sleepy"), "a discarded tab keeps its URL");
-check(s2.dirtyTabs && Object.keys(s2.dirtyTabs).length === 1, `content.js should have reported the /form tab dirty, got ${JSON.stringify(s2.dirtyTabs)}`);
-check(s2.stats.skipped["unsaved-form"] === 1, `the /form tab should be skipped as unsaved-form, got ${JSON.stringify(s2.stats.skipped)}`);
+check(s2.dirtyTabs && Object.keys(s2.dirtyTabs).length === 3, `content.js should have reported /form, /embedded and /twoforms dirty, got ${JSON.stringify(s2.dirtyTabs)}`);
+check(s2.stats.skipped["unsaved-form"] === 3, `the three draft tabs should be skipped as unsaved-form, got ${JSON.stringify(s2.stats.skipped)}`);
 check(s2.formDiscarded === false && s2.formUrl.endsWith("/form"), "the tab with unsaved text must stay awake");
+check(s2.embDiscarded === false, "a draft in an embedded editor must keep its tab awake");
+check(s2.twoDiscarded === false, "sending another form must not clear a draft");
+check(s2.stats.parked === 0, "with parking off nothing is closed, however old");
 const d0 = new Date(), p2 = n => String(n).padStart(2, "0");   // local day, as background.js dayKey()
 const today = `${d0.getFullYear()}-${p2(d0.getMonth() + 1)}-${p2(d0.getDate())}`;
 check(s2.daily && s2.daily[today] && s2.daily[today].parked === 3, "daily counters should record the parks");
@@ -150,5 +172,5 @@ console.log(JSON.stringify({ chrome: chromePath, sweep1: s1.stats, sweep2: s2.st
 ws.close();
 cleanup();
 if (fails.length) { console.error("FAIL\n - " + fails.join("\n - ")); process.exit(1); }
-console.log("OK: parks idle tabs into a dated bookmark folder, sleeps idle tabs, leaves active, never-touch and unsaved-form tabs alone");
+console.log("OK: parks idle tabs when parking is on, sleeps idle tabs, leaves active, never-touch and draft tabs alone (drafts in iframes and beside a sent form included)");
 process.exit(0);
