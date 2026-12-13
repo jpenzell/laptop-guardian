@@ -372,6 +372,56 @@ class CopyTests(Base):
         self.assertEqual(movie.read_bytes(), before)
         self.assertIn("folders and files", (self.home / "Downloads" / archive.NOTE_NAME).read_text())
 
+    def test_mac_only_data_keeps_the_original(self):
+        src = self.work_folder()
+        saved = archive._xattr_names
+        archive._xattr_names = lambda p: (["com.apple.quarantine", "com.apple.ResourceFork"]
+                                          if p.endswith("report.html") else ["com.apple.metadata:kMDItemWhereFroms"])
+        try:
+            r = archive.archive_one(self.cand(src), self.drive, manifest=self.manifest)
+        finally:
+            archive._xattr_names = saved
+        self.assertFalse(r["ok"])
+        self.assertIn("report.html holds a resource fork", r["why"])
+        self.assertTrue(src.exists())
+        self.assertEqual(archive.read_manifest(self.manifest), [])
+        self.assertFalse(list(self.drive.glob("*.tar")) if self.drive.exists() else [], "no copy left behind")
+
+    def test_a_save_after_the_last_check_puts_the_original_back(self):
+        src = self.work_folder()
+        real, calls = archive.tree_stat, []
+
+        def tree_stat(p):
+            calls.append(p)
+            out = real(p)
+            if ".guardian-moving-" in str(p):
+                out = dict(out, newest=out["newest"] + 60)      # an editor saved into it just now
+            return out
+        archive.tree_stat = tree_stat
+        try:
+            r = archive.archive_one(self.cand(src), self.drive, manifest=self.manifest)
+        finally:
+            archive.tree_stat = real
+        self.assertFalse(r["ok"])
+        self.assertIn("changed while it was being copied", r["why"])
+        self.assertTrue((src / "project" / "work" / "data.bin").exists(), "back under its own name")
+        self.assertEqual(list(self.drive.glob("*.tar")), [], "the stale copy is not left on the drive")
+        self.assertEqual(archive.read_manifest(self.manifest), [])
+
+    def test_what_cannot_be_removed_is_reported_and_stays_under_its_name(self):
+        src = self.work_folder()
+        saved = archive.force_rmtree
+        archive.force_rmtree = lambda p: 3
+        try:
+            r = archive.archive_one(self.cand(src), self.drive, manifest=self.manifest)
+        finally:
+            archive.force_rmtree = saved
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["leftover"], 3)
+        self.assertIn("could not be removed here; they are still in " + str(src), r["why"])
+        self.assertTrue(src.exists())
+        self.assertFalse(list(src.parent.glob(".guardian-moving-*")))
+
     def test_a_second_copy_is_checked_against_the_recorded_checksum(self):
         src = self.work_folder()
         archive.archive_one(self.cand(src), self.drive, manifest=self.manifest, host="Mac")

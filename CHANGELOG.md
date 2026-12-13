@@ -5,6 +5,30 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## 1.4.6 (2026-12-13): moves take exactly what you approved, and nothing they cannot bring back
+
+From Codex's second review (log 5179), checked against the code:
+
+- **Move all** no longer takes the selected row along with the unused work folders (it could
+  take a folder changed today, or a file). Each row is identified by its full path, so two
+  folders with the same name under two roots are never confused.
+- The approved list in **Move old work folders** is what moves: the background run no longer
+  re-scans and adds folders that became eligible after you answered, or picks another drive.
+- Big folders in Downloads now really move when picked. Before, the archive's own rules refused
+  them, so the dialog offered them every day and nothing happened. Old Codex threads are no longer
+  listed: they are sessions, which Guardian never removes.
+- Anything that holds Mac-only data the archive cannot carry (a resource fork, or extended
+  attributes other than download and Finder notes) stays on the Mac, and the dialog says which file.
+- Before removing the original, Guardian steps it aside and checks it once more: an app that
+  saved into it at the last moment is caught, the original is put back and the copy discarded.
+- A move that copied but could not remove everything is reported as partial, with where the
+  copy is and what is left, and the item stays listed. One item's error no longer hides how
+  the others went.
+- Uninstall keeps the record of what is on which drive when it cannot be read, instead of
+  treating it as empty.
+- A public release must be signed and notarized and use a new version number.
+- The daily offer remembers what it last showed across restarts.
+
 ## 1.4.5 (2026-12-13): Free up disk space moves files too
 
 - **Move it to the drive** now works for a file as well as a folder: the same checked copy (one

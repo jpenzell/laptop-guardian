@@ -45,7 +45,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "1.4.5"
+VERSION = "1.4.6"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -2381,22 +2381,18 @@ def big_items(folders: list, top: int = 12) -> list:
 # archive on one click, and so does a file (since 1.4.5); either can be shown in Finder first.
 
 def free_space_candidates(cfg: dict, plan: dict, big: list, sessions: dict = None, home: Path = None) -> list:
-    """What could go, biggest first, at most twelve. `plan` is archive_plan(cfg) (work folders),
-    `big` is big_items(...) and `sessions` an archive_plan over old Codex thread months."""
+    """What could go, biggest first, at most twelve. `plan` is archive_plan(cfg) (work folders) and
+    `big` is big_items(...). Each id carries the full path: two folders called Project under two
+    roots are two rows. Old Codex threads are not listed: they are sessions, which Guardian never
+    removes, and the archive refuses them anyway (`sessions` is accepted and ignored)."""
     home = home or HOME
     min_mb = (cfg.get("disk") or {}).get("free_space_min_mb", 300)
     out, seen = [], set()
     for c in (plan or {}).get("move") or []:
         seen.add(c["path"])
-        out.append({"id": f"work:{c['name']}", "kind": "folder", "root": c["root"], "name": c["name"], "path": c["path"],
+        out.append({"id": f"work:{c['path']}", "kind": "folder", "root": c["root"], "name": c["name"], "path": c["path"],
                     "mb": c["mb"], "days": (plan or {}).get("days", 30),
                     "label": f"{c['name']}: {c['mb'] / 1024:.1f} GB work folder, unused {c['age_days']} days"})
-    for c in (sessions or {}).get("move") or []:
-        seen.add(c["path"])
-        month = Path(c["root"]).name + "-" + c["name"]
-        out.append({"id": f"codex:{c['path']}", "kind": "folder", "root": c["root"], "name": c["name"], "path": c["path"],
-                    "mb": c["mb"], "days": (sessions or {}).get("days", 60),
-                    "label": f"Codex threads from {month}: {c['mb'] / 1024:.1f} GB, last used {c['age_days']} days ago"})
     for mb, when, path in big or []:
         if path in seen or mb < min_mb:
             continue
@@ -2407,8 +2403,8 @@ def free_space_candidates(cfg: dict, plan: dict, big: list, sessions: dict = Non
             out.append({"id": f"big:{path}", "kind": "folder", "root": str(p.parent), "name": p.name, "path": path,
                         "mb": mb, "days": 0, "label": f"{short}: {mb / 1024:.1f} GB folder, last changed {when}"})
         else:
-            out.append({"id": f"file:{path}", "kind": "file", "path": path, "mb": mb,
-                        "label": f"{short}: {mb / 1024:.1f} GB file, last changed {when}"})
+            out.append({"id": f"file:{path}", "kind": "file", "root": str(p.parent), "name": p.name, "path": path,
+                        "mb": mb, "label": f"{short}: {mb / 1024:.1f} GB file, last changed {when}"})
     out = [c for c in out if c["mb"] >= min_mb]
     return sorted(out, key=lambda c: -c["mb"])[:12]
 
@@ -2419,7 +2415,7 @@ def free_space_dialog(cands: list, free_gb, floor_gb, volume) -> dict:
     where = volume["name"] if volume else None
     if not cands:
         intro = (f"{free_gb:.0f} GB free; Guardian's floor is {floor_gb} GB. Nothing big enough to be worth moving "
-                 "was found in Downloads, Documents, Desktop, your work folders or old Codex threads.")
+                 "was found in Downloads, Documents, Desktop or your work folders.")
     else:
         intro = (f"{free_gb:.0f} GB free; Guardian's floor is {floor_gb} GB. Free disk is also the room swap can grow "
                  "into. These are the biggest things that are yours to decide. "
@@ -2454,12 +2450,8 @@ def free_space_build(cfg: dict, menu: dict, show: bool = True) -> dict:
     list for the clicks that follow."""
     import archive
     plan = archive_plan(cfg)
-    years = sorted(p for p in (HOME / ".codex/sessions").glob("[0-9][0-9][0-9][0-9]") if p.is_dir()) \
-        if (HOME / ".codex/sessions").is_dir() else []
-    sessions = archive_plan(cfg, days=(cfg.get("disk") or {}).get("free_space_sessions_days", 60),
-                            roots=[str(y) for y in years]) if years else None
     big = big_items([HOME / "Downloads", HOME / "Documents", HOME / "Desktop"], 20)
-    cands = free_space_candidates(cfg, plan, big, sessions)
+    cands = free_space_candidates(cfg, plan, big)
     vols = archive.volumes()
     volume = (plan.get("volume") or (max(vols, key=lambda v: v["free_mb"]) if vols else None))
     free = sample_system().get("disk_free_gb") or 0
@@ -2473,50 +2465,54 @@ def free_space_build(cfg: dict, menu: dict, show: bool = True) -> dict:
 
 
 def free_space_move(cfg: dict, menu: dict, picked: str, everything: bool = False) -> dict:
-    """Archive the picked folder or file (or every listed unused folder) with the same checked
-    copy-then-remove the archive feature uses. A file moves only when picked on its own."""
+    """Move exactly what was approved in the dialog: the one picked row, or (Move all) every unused
+    work folder shown, never the selection along with them. Each goes through the checked
+    copy-then-remove of the archive. Every item ends as moved, partly moved, or stayed (with why)."""
     fs = menu.get("free_space") or {}
     cands = fs.get("cands") or []
-    chosen = [c for c in cands if (c["kind"] == "folder" and everything and c.get("days", 0) > 0)
-              or c["id"] == picked]
+    if everything:
+        chosen = [c for c in cands if c["kind"] == "folder" and c["id"].startswith("work:") and c.get("days", 0) > 0]
+    else:
+        chosen = [c for c in cands if c["id"] == picked][:1]
     volume = fs.get("volume")
     if not chosen or not volume:
         return {"text": "Open \"Free up disk space\" again and pick an item." if not chosen else
                 "No external drive is connected.", "moved": [], "ok": False}
-    moved, kept = [], []
+    moved, partly, kept = [], [], []
     for c in chosen:
-        if c["kind"] == "file":
-            plan, why = free_space_file_plan(c, volume)
-            if plan is None:
-                kept.append((Path(c["path"]).name, why))
+        name = c.get("name") or Path(c["path"]).name
+        try:
+            if c["id"].startswith("work:"):
+                plan = archive_plan(cfg, days=c["days"], only=[c["name"]], roots=[c["root"]], to=volume["name"])
+                plan["move"] = [m for m in plan["move"] if m["path"] == c["path"]]     # the row shown, no other
+                plan["mb"] = sum(m["mb"] for m in plan["move"])
+                why = "" if plan["move"] and plan["volume"] else \
+                    plan.get("why") or "it was used again since the list was made"
+            else:
+                plan, why = free_space_item_plan(c, volume)
+            if why:
+                kept.append((name, why))
                 continue
             res = archive_run(cfg, plan, announce=False)
             if res.get("busy"):
-                kept.append((Path(c["path"]).name, "another move to the drive was still running"))
+                kept.append((name, "another move to the drive was still running"))
                 continue
-            moved += res["moved"]
-            kept += [(r["name"], r["why"]) for r in res["kept"]]
+        except Exception as e:      # one item's failure never hides how the others went
+            log_event("error", error=repr(e), job="free_space_move", where=error_where(e))
+            kept.append((name, f"it stopped with an error ({e.__class__.__name__}); nothing was removed"))
             continue
-        plan = archive_plan(cfg, days=c["days"], only=[c["name"]], roots=[c["root"]], to=volume["name"])
-        if not plan["move"] or plan["volume"] is None:
-            kept.append((c["name"], plan.get("why") or "it changed since the list was made"))
-            continue
-        res = archive_run(cfg, plan, announce=False)
-        if res.get("busy"):
-            kept.append((c["name"], "another move to the drive was still running"))
-            continue
-        moved += res["moved"]
+        for r in res["moved"]:
+            (partly if r.get("leftover") else moved).append(r)
         kept += [(r["name"], r["why"]) for r in res["kept"]]
     mb = sum(r["mb"] for r in moved)
-    # The list is what the dialog shows next: a moved folder leaves it, one that stayed says why.
-    # (On the first real Mac the dialog kept offering the same folder, with no word on how the
-    # last try went.)
-    gone = {r["name"] for r in moved}
+    # The list is what the dialog shows next: a moved item leaves it, one that stayed says why.
+    gone = {r["source"] for r in moved if r.get("source")} | {r["name"] for r in moved if not r.get("source")}
     why = dict(kept)
+    why.update({r["name"]: "copied to the drive, but some of it could not be removed here" for r in partly})
     left = []
     for c in cands:
         name = c.get("name") or Path(c["path"]).name
-        if c in chosen and name in gone:
+        if c in chosen and (c["path"] in gone or name in gone):
             continue
         if c in chosen and name in why:
             c = dict(c, label=c.get("label", name).split(" \u2014 stayed")[0] + f" \u2014 stayed last time: {why[name]}"[:200])
@@ -2525,37 +2521,52 @@ def free_space_move(cfg: dict, menu: dict, picked: str, everything: bool = False
     free = sample_system().get("disk_free_gb")
     text = (f"Moved {len(moved)} item{'s' if len(moved) != 1 else ''} ({mb / 1024:.1f} GB) to {volume['name']}, each "
             f"copy checked; {free} GB free now." if moved else "Nothing was moved.")
+    for r in partly[:2]:
+        text += f" {r['name']}: {r['why']}."
     if kept:
         text += " Stayed: " + "; ".join(f"{n} ({w})" for n, w in kept[:3]) + "."
-    log_event("free_space", phase="moved", moved=len(moved), mb=mb, kept=kept[:5], volume=volume["name"])
+    log_event("free_space", phase="moved", moved=len(moved), partly=len(partly), mb=mb, kept=kept[:5],
+              volume=volume["name"])
     return {"text": text, "moved": moved, "ok": bool(moved)}
 
 
 PARTIAL_DOWNLOADS = (".crdownload", ".download", ".part", ".partial", ".opdownload")
 
 
-def free_space_file_plan(c: dict, volume: dict, now: float = None):
-    """(plan for archive_run, '') for one picked file, or (None, why it stays). A file still being
-    written (a download in progress, a disk image in use) stays: the copy would not match."""
+def free_space_item_plan(c: dict, volume: dict, now: float = None):
+    """(plan for archive_run, '') for one picked file or folder outside the work folders (Downloads,
+    Documents, Desktop), or (None, why it stays). Something still being written (a download in
+    progress, a folder an app saved into in the last hour) stays: the copy would not match."""
     import archive
     p = Path(c["path"])
     try:
         st = p.lstat()
+        if stat.S_ISDIR(st.st_mode):
+            t = archive.tree_stat(p)
+            if t["dataless"]:
+                return None, "part of it is in the cloud, not on this disk"
+            newest, logical, mb = t["newest"], t["logical"], t["disk"] // 1048576
+        elif stat.S_ISREG(st.st_mode):
+            newest, logical, mb = st.st_mtime, st.st_size, st.st_blocks * 512 // 1048576
+        else:
+            return None, "it is not a regular file or folder"
+    except FileNotFoundError:
+        return None, "it is no longer there"
     except OSError as e:
-        return None, "it is no longer there" if isinstance(e, FileNotFoundError) else f"it could not be read ({e.strerror or e})"
-    if not stat.S_ISREG(st.st_mode):
-        return None, "it is not a regular file"
+        return None, f"it could not be read ({e.strerror or e})"
     if p.name.lower().endswith(PARTIAL_DOWNLOADS):
         return None, "it is a download that has not finished"
-    if (now or time.time()) - st.st_mtime < 3600:
+    if (now or time.time()) - newest < 3600:
         return None, "it changed in the last hour, so it may still be in use"
-    mb = st.st_blocks * 512 // 1048576
-    vol, why = archive.pick_destination(archive.volumes(), volume["name"], st.st_size / 1048576)
+    vol, why = archive.pick_destination(archive.volumes(), volume["name"], logical / 1048576)
     if vol is None:
         return None, why
     cand = {"root": str(p.parent), "name": p.name, "path": str(p), "mb": mb,
-            "logical_mb": st.st_size // 1048576, "newest": st.st_mtime}
+            "logical_mb": logical // 1048576, "newest": newest}
     return {"move": [cand], "volume": vol, "mb": mb}, ""
+
+
+free_space_file_plan = free_space_item_plan        # its name in 1.4.5
 
 
 def free_space_reshow(cfg: dict, menu: dict, text: str, ok: bool) -> dict:
@@ -2569,18 +2580,33 @@ def free_space_reshow(cfg: dict, menu: dict, text: str, ok: bool) -> dict:
     return spec
 
 
+def free_space_offer_path() -> Path:
+    return LOG_DIR / "free-space-offer.json"
+
+
 def free_space_auto(cfg: dict, menu: dict, now: float = None) -> bool:
-    """The once-a-day offer when the disk is under the floor. Shown only when the list changed
-    since the last time it was offered, or a week has passed: the same list every morning is a
-    nag, not news. Returns True when it was shown."""
+    """The once-a-day offer when the disk is under the floor. Shown only when the list or the drive
+    changed since the last time it was offered, or a week has passed: the same list every morning
+    is a nag, not news. Remembered on disk, so a restart does not re-offer it. True when shown."""
     now = now or time.time()
     spec = free_space_build(cfg, menu, show=False)
     ids = sorted(i["id"] for i in spec["choices"]["items"])
-    last = menu.get("free_space_auto") or {}
-    if not ids or (ids == last.get("ids") and now - last.get("ts", 0) < 7 * 86400):
+    drive = ((menu.get("free_space") or {}).get("volume") or {}).get("name")
+    last = menu.get("free_space_auto")
+    if last is None:
+        try:
+            last = json.loads(free_space_offer_path().read_text())
+        except (OSError, ValueError):
+            last = {}
+    if not ids or (ids == last.get("ids") and drive == last.get("drive") and now - last.get("ts", 0) < 7 * 86400):
         log_event("free_space", phase="auto-skipped", items=len(ids))
         return False
-    menu["free_space_auto"] = {"ids": ids, "ts": now}
+    menu["free_space_auto"] = {"ids": ids, "drive": drive, "ts": now}
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        free_space_offer_path().write_text(json.dumps(menu["free_space_auto"]))
+    except OSError:
+        pass
     show_dialog("free-space.json", spec, "Free up disk space")
     return True
 
@@ -3109,11 +3135,18 @@ class ArchiveOps:
         show_dialog("archive.json", archive_dialog(plan, sample_system().get("disk_free_gb")),
                     "Old work folders that could move to a drive")
 
-    def start(self, cfg: dict):
+    def start(self, cfg: dict, plan: dict = None):
         """The copy runs in its own low-priority process: it can take half an hour, and the
-        worker slot must stay free for everything else."""
+        worker slot must stay free for everything else. It moves only the folders and the drive
+        the owner approved (written to a file it reads), never a fresh scan's."""
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         cmd = [sys.executable, str(Path(__file__).resolve()), "archive", "--yes", "--announce"]
+        if plan:
+            approved = LOG_DIR / "archive-approved.json"
+            approved.write_text(json.dumps({"paths": [c["path"] for c in plan["move"]],
+                                            "roots": sorted({c["root"] for c in plan["move"]}),
+                                            "days": plan.get("days"), "volume": plan["volume"]["name"]}))
+            cmd += ["--approved", str(approved)]
         if shutil.which("nice"):
             cmd = ["nice", "-n", "10"] + cmd
         return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=open(LOG_DIR / "archive.out.log", "ab"),
@@ -3127,7 +3160,7 @@ def archive_ask(cfg: dict, st: dict, plan: dict, free_gb, ops=None) -> dict:
     answer = ops.ask(archive_text(plan, free_gb), ARCHIVE_BUTTONS, "Not now")
     if answer == "Move them":
         st["scan"] = None
-        st["proc"] = ops.start(cfg)
+        st["proc"] = ops.start(cfg, plan)
         return log_event("archive", phase="accepted", folders=len(plan["move"]), mb=plan["mb"])
     if answer == "Show me":
         ops.show(plan)
@@ -3292,7 +3325,21 @@ def archive_cmd(cfg: dict, args):
             if why:
                 print(f"{r}: {why}")
                 return
-    plan = archive_plan(cfg, days=args.older_than, to=args.to, only=args.only, roots=roots)
+    if getattr(args, "approved", None):
+        try:
+            ok = json.loads(Path(args.approved).read_text())
+        except (OSError, ValueError):
+            print("the approved list could not be read; nothing was moved")
+            return
+        plan = archive_plan(cfg, days=ok.get("days"), to=ok["volume"], roots=ok["roots"])
+        approved = set(ok["paths"])
+        dropped = [c["name"] for c in plan["move"] if c["path"] not in approved]
+        plan["move"] = [c for c in plan["move"] if c["path"] in approved]   # only what was shown and approved
+        plan["mb"] = sum(c["mb"] for c in plan["move"])
+        if dropped:
+            print("not approved, so left alone: " + ", ".join(dropped))
+    else:
+        plan = archive_plan(cfg, days=args.older_than, to=args.to, only=args.only, roots=roots)
     for line in archive_lines(plan):
         print(line)
     if not args.yes:
@@ -4772,7 +4819,7 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
             say("The list is out of date or the drive is gone. Choose \"Move old work folders\" again.", ok=False)
             return False
         st["scan"] = None
-        st["proc"] = (menu.get("archive_ops") or ArchiveOps()).start(cfg)
+        st["proc"] = (menu.get("archive_ops") or ArchiveOps()).start(cfg, plan)
         log_event("archive", phase="accepted", folders=len(plan["move"]), mb=plan["mb"], via="menu")
         say(f"Moving {len(plan['move'])} folders to {plan['volume']['name']}. A notification says when it is done.")
     elif action == "close_duplicate_tabs":
@@ -7047,10 +7094,13 @@ def keep_archive_record():
     ("kept", original) when it could not be made: the uninstall then leaves the original."""
     src = archive_manifest()
     try:
-        if not (src.is_file() and src.stat().st_size):
+        if not src.stat().st_size:
             return "none", None
-    except OSError:
+    except FileNotFoundError:
         return "none", None
+    except OSError as e:            # unreadable is not "none": the uninstall must leave it in place
+        log_event("error", error=repr(e), job="uninstall")
+        return "kept", src
     try:
         stamp = datetime.now().strftime("%Y-%m-%d %H%M")
         dst = HOME / "Documents" / f"Guardian archive list {stamp}.jsonl"
@@ -7392,6 +7442,7 @@ def main(argv=None):
     p.add_argument("--second-home", metavar="FOLDER", help="a folder where you keep your own copies; guardian looks there")
     p.add_argument("--check", action="store_true", help="read every reachable copy and compare it with its recorded checksum")
     p.add_argument("--announce", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--approved", metavar="FILE", help=argparse.SUPPRESS)
     sub.add_parser("doctor", help="check the install")
     p = sub.add_parser("mcp", help="install | uninstall | status: Guardian as an MCP tool server for Claude Desktop, Claude Code and Codex")
     p.add_argument("state", nargs="?", choices=["install", "uninstall", "status"], default="status")

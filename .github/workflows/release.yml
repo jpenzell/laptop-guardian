@@ -90,6 +90,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' guardian.py | head -1)"
+          # A public download must be the signed, notarized, Gatekeeper-checked build, and never
+          # replace one that is already published under the same version.
+          if [ "${{ steps.cert.outputs.signed }}" != "yes" ]; then
+            echo "::error::Not signed: the certificate secrets are missing. Nothing was published."; exit 1
+          fi
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "::error::v$VERSION is already published. Raise VERSION in guardian.py first."; exit 1
+          fi
           NOTE="Download Guardian.dmg, open it, drag Guardian into Applications, and open Guardian."
           if [ "${{ steps.cert.outputs.signed }}" != "yes" ]; then
             NOTE="$NOTE This build is not signed by a registered developer: the first time, macOS will refuse to open it. Go to System Settings > Privacy & Security and click Open Anyway."

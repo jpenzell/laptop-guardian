@@ -68,6 +68,44 @@ class ArchiveError(Exception):
     pass
 
 
+# Extended attributes that carry no data of their own: losing them on a round trip loses a
+# "downloaded from" note, a Finder flag or a tag at most. Anything else (a resource fork above
+# all) holds real data the tar does not carry, so whatever has it stays on the Mac.
+BENIGN_XATTRS = {"com.apple.quarantine", "com.apple.lastuseddate#PS", "com.apple.FinderInfo",
+                 "com.apple.provenance", "com.apple.macl", "com.apple.TextEncoding"}
+
+
+def _xattr_names(path) -> list:
+    if hasattr(os, "listxattr"):
+        try:
+            return os.listxattr(path, follow_symlinks=False)
+        except OSError:
+            return []
+    if not IS_MAC:
+        return []
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        p = os.fsencode(str(path))
+        n = libc.listxattr(p, None, ctypes.c_size_t(0), 1)          # 1 = XATTR_NOFOLLOW
+        if n <= 0:
+            return []
+        buf = ctypes.create_string_buffer(n)
+        n = libc.listxattr(p, buf, ctypes.c_size_t(n), 1)
+        return [x.decode("utf-8", "replace") for x in buf.raw[:max(n, 0)].split(b"\0") if x]
+    except (OSError, AttributeError, ValueError):
+        return []
+
+
+def data_xattr(src):
+    """(path, attribute name) of the first entry holding data the archive would not carry, or None."""
+    for path, _st in walk_entries(src):
+        for name in _xattr_names(path):
+            if name not in BENIGN_XATTRS and not name.startswith("com.apple.metadata:"):
+                return path, name
+    return None
+
+
 # ----------------------------------------------------------------- what could move
 
 def resolve_root(raw, home: Path = None) -> Path:
@@ -542,12 +580,17 @@ def archive_one(cand: dict, folder: Path, manifest=None, restore_hint: str = "gu
     matches and the original did not change, remove the original. Returns {'ok', 'name', 'why', ...}."""
     src = Path(cand["path"])
     res = {"ok": False, "name": src.name, "source": str(src), "why": "", "mb": cand.get("mb", 0)}
-    part = None
+    part = made = None
     t0 = time.time()
     try:
         before = tree_stat(src)
         if before["dataless"]:
             raise ArchiveError("partly in the cloud, not on this disk")
+        extra = data_xattr(src)
+        if extra:
+            what = "a resource fork" if extra[1] == "com.apple.ResourceFork" else f"extra Mac data ({extra[1]})"
+            raise ArchiveError(f"{os.path.basename(extra[0])} holds {what} that the drive's copy cannot carry, "
+                               "so it stays on this Mac")
         if cand.get("newest") and before["newest"] > cand["newest"] + 1:
             raise ArchiveError("it changed after it was measured")
         folder = Path(folder)
@@ -562,13 +605,28 @@ def archive_one(cand: dict, folder: Path, manifest=None, restore_hint: str = "gu
         if v["entries"] != w["entries"] or any(after[k] != before[k] for k in ("newest", "entries", "logical")):
             raise ArchiveError("the folder changed while it was being copied")
         os.replace(part, tar_path)
-        part = None
-    except (OSError, tarfile.TarError, ArchiveError) as e:
-        if part is not None:
+        part, made = None, tar_path
+        # Step it aside before removing it, then look once more: an app that saves into it after the
+        # last check saves into the renamed one, and that is seen here and the original put back.
+        hold = src.with_name(f".guardian-moving-{os.getpid()}-{src.name}")
+        os.rename(src, hold)
+        last = tree_stat(hold)
+        if any(last[k] != before[k] for k in ("newest", "entries", "logical")):
+            if not os.path.lexists(src):
+                os.rename(hold, src)
             try:
-                part.unlink()
+                tar_path.unlink()
             except OSError:
                 pass
+            raise ArchiveError("it changed while it was being copied" +
+                               ("" if not os.path.lexists(hold) else f"; it is at {hold}"))
+    except (OSError, tarfile.TarError, ArchiveError) as e:
+        for leftover in (part, made):          # a copy that is not recorded is not left on the drive
+            if leftover is not None:
+                try:
+                    leftover.unlink()
+                except OSError:
+                    pass
         res["why"] = str(e)
         return res
     row = {"ts": datetime.now().isoformat(timespec="seconds"), "host": host or HOST, "kind": "archived",
@@ -580,12 +638,15 @@ def archive_one(cand: dict, folder: Path, manifest=None, restore_hint: str = "gu
     except OSError:
         pass
     _append(manifest, row)                 # recorded before anything is removed
-    left = force_rmtree(src) if stat.S_ISDIR(os.lstat(src).st_mode) else remove_file(src)
+    left = force_rmtree(hold) if stat.S_ISDIR(os.lstat(hold).st_mode) else remove_file(hold)
+    if left and os.path.lexists(hold) and not os.path.lexists(src):
+        os.rename(hold, src)               # what could not be removed goes back under its own name
     _note(row["root"], row, restore_hint)
     res.update(ok=True, archive=str(tar_path), mb=row["mb"], entries=row["entries"],
                seconds=row["seconds"], leftover=left)
     if left:
-        res["why"] = f"copied and checked, but {left} items could not be removed here"
+        res["why"] = (f"copied and checked to {tar_path}, but {left} items could not be removed here; they are "
+                      f"still in {src}")
     return res
 
 

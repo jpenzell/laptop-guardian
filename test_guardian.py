@@ -1415,7 +1415,7 @@ class FakeArchiveOps:
     def show(self, plan):
         self.calls.append(("show",))
 
-    def start(self, cfg):
+    def start(self, cfg, plan=None):
         self.calls.append(("start",))
         return self.proc
 
@@ -3529,10 +3529,11 @@ class FreeSpaceTests(unittest.TestCase):
                (5100, "2026-10-02", str(self.home / "Documents/Codex/old-project")),      # already in the plan
                (120, "2026-11-01", str(self.home / "Downloads/small.zip"))]
         cands = g.free_space_candidates(self.cfg, plan, big, sessions, home=self.home)
-        self.assertEqual([c["id"].split(":")[0] for c in cands], ["file", "work", "codex", "big"], "biggest first, no duplicate")
-        self.assertEqual([c["kind"] for c in cands], ["file", "folder", "folder", "folder"])
-        self.assertIn("Codex threads from 2026-08", cands[2]["label"])
-        self.assertEqual(cands[3]["days"], 0, "a big folder in Downloads is movable regardless of age")
+        self.assertEqual([c["id"].split(":")[0] for c in cands], ["file", "work", "big"],
+                         "biggest first, no duplicate, no Codex threads (sessions are never removed)")
+        self.assertEqual(cands[1]["id"], "work:" + str(self.home / "Documents/Codex/old-project"),
+                         "the full path: two folders with one name under two roots are two rows")
+        self.assertEqual(cands[2]["days"], 0, "a big folder in Downloads is movable regardless of age")
         self.assertTrue(all(c["mb"] >= 300 for c in cands))
 
     def test_dialog_offers_only_what_is_possible(self):
@@ -3558,49 +3559,63 @@ class FreeSpaceTests(unittest.TestCase):
         self.assertEqual([b["label"] for b in empty["buttons"]], ["Close"])
         self.assertIn("Nothing big enough", empty["intro"])
 
-    def test_move_picks_one_or_all_and_never_a_file(self):
+    def test_move_takes_exactly_what_was_approved(self):
         calls = []
-        saved = (g.archive_plan, g.archive_run, g.sample_system)
-        g.archive_plan = lambda cfg, days=None, to=None, only=None, roots=None: {
-            "move": [{"name": only[0]}] if only and only[0] != "gone" else [], "volume": {"name": to}, "why": "it moved"}
-        g.archive_run = lambda cfg, plan, announce=False: (calls.append(plan["move"][0]["name"]) or
-                                                          {"moved": [{"name": plan["move"][0]["name"], "mb": 1000}], "kept": []})
+        saved = (g.archive_plan, g.archive_run, g.sample_system, g.free_space_item_plan)
+
+        def plan_for(cfg, days=None, to=None, only=None, roots=None):
+            # the scan finds every folder of that name under the root, the way two "Project"s would
+            found = [{"name": n, "root": r, "path": f"{r}/{n}", "mb": 1000} for r in roots for n in only if n != "gone"]
+            return {"move": found, "volume": {"name": to}, "why": ""}
+        g.archive_plan = plan_for
+        g.archive_run = lambda cfg, plan, announce=False: (calls.append([m["path"] for m in plan["move"]]) or {
+            "moved": [{"name": m["name"], "source": m["path"], "mb": 1000} for m in plan["move"]], "kept": []})
+        g.free_space_item_plan = lambda c, volume: ({"move": [{"name": c["name"], "path": c["path"], "root": c["root"],
+                                                               "mb": 1}], "volume": volume, "mb": 1}, "")
         g.sample_system = lambda: {"disk_free_gb": 31.0}
+        row = lambda kind, path, days: {"id": f"{kind}:{path}", "kind": "file" if kind == "file" else "folder",
+                                        "mb": 1000, "path": path, "root": path.rsplit("/", 1)[0],
+                                        "name": path.rsplit("/", 1)[1], "days": days, "label": path}
         try:
-            menu = {"free_space": {"cands": [
-                {"id": "file:a", "kind": "file", "mb": 9300, "path": "/x/a"},
-                {"id": "work:b", "kind": "folder", "mb": 5100, "path": "/x/b", "root": "/x", "name": "b", "days": 30},
-                {"id": "big:c", "kind": "folder", "mb": 1200, "path": "/x/c", "root": "/x", "name": "c", "days": 0},
-                {"id": "work:gone", "kind": "folder", "mb": 800, "path": "/x/gone", "root": "/x", "name": "gone", "days": 30}],
-                "volume": {"name": "My Passport", "path": "/Volumes/My Passport"}}}
-            res = g.free_space_move(self.cfg, menu, "work:b")
-            self.assertEqual(calls, ["b"])
-            self.assertTrue(res["ok"])
+            menu = {"free_space": {"cands": [row("work", "/a/Project", 40), row("work", "/b/Project", 40),
+                                             row("big", "/x/Documents/busy", 0), row("file", "/x/Downloads/a.mov", 0),
+                                             row("work", "/a/gone", 40)],
+                                   "volume": {"name": "My Passport", "path": "/Volumes/My Passport"}}}
+            res = g.free_space_move(self.cfg, menu, "work:/b/Project")
+            self.assertEqual(calls, [["/b/Project"]], "the row shown, not the other folder with the same name")
             self.assertIn("31.0 GB free now", res["text"])
-            res = g.free_space_move(self.cfg, menu, "file:a")
-            self.assertFalse(res["ok"], "a file is never moved from here")
-            self.assertIn("a (it is no longer there)", res["text"], "a file is moved like a folder, when it is there")
-            self.assertNotIn("work:b", [c["id"] for c in menu["free_space"]["cands"]],
-                             "a moved folder leaves the list, so it is never offered again")
+            self.assertNotIn("work:/b/Project", [c["id"] for c in menu["free_space"]["cands"]])
             calls.clear()
-            res = g.free_space_move(self.cfg, menu, None, everything=True)
-            self.assertEqual(calls, [], "the only other unused folder has vanished; c may be in use today")
-            self.assertIn("Stayed: gone (it moved)", res["text"])
-            gone = next(c for c in menu["free_space"]["cands"] if c["id"] == "work:gone")
-            self.assertIn("stayed last time: it moved", gone["label"], "the list says how the last try went")
-            g.free_space_move(self.cfg, menu, None, everything=True)
-            gone = next(c for c in menu["free_space"]["cands"] if c["id"] == "work:gone")
-            self.assertEqual(gone["label"].count("stayed last time"), 1)
-            g.free_space_move(self.cfg, menu, "big:c")
-            self.assertEqual(calls, ["c"], "a folder that may be in use moves only when picked on its own")
-            self.assertFalse(g.free_space_move(self.cfg, {}, "work:b")["ok"], "no list yet")
+            res = g.free_space_move(self.cfg, menu, "big:/x/Documents/busy", everything=True)
+            self.assertEqual(calls, [["/a/Project"]],
+                             "Move all: unused work folders only, never the selection or a file along with them")
+            self.assertIn("Stayed: gone (it was used again since the list was made)", res["text"])
+            gone = next(c for c in menu["free_space"]["cands"] if c["id"] == "work:/a/gone")
+            self.assertIn("stayed last time", gone["label"])
+            calls.clear()
+            g.free_space_move(self.cfg, menu, "file:/x/Downloads/a.mov")
+            self.assertEqual(calls, [["/x/Downloads/a.mov"]], "a file moves when picked on its own")
+            self.assertFalse(g.free_space_move(self.cfg, {}, "work:/a/Project")["ok"], "no list yet")
+            g.archive_run = lambda cfg, plan, announce=False: {"moved": [{"name": "busy", "source": "/x/Documents/busy",
+                                                                         "mb": 1000, "leftover": 2,
+                                                                         "why": "2 items could not be removed"}], "kept": []}
+            res = g.free_space_move(self.cfg, menu, "big:/x/Documents/busy")
+            self.assertFalse(res["ok"], "a partial move is not reported as a move")
+            self.assertIn("busy: 2 items could not be removed", res["text"])
+            self.assertIn("busy", [c["name"] for c in menu["free_space"]["cands"]], "it stays listed")
+
+            def boom(*a, **k):
+                raise OSError(5, "Input/output error")
+            g.free_space_item_plan = boom
+            res = g.free_space_move(self.cfg, menu, "big:/x/Documents/busy")
+            self.assertIn("stopped with an error (OSError); nothing was removed", res["text"])
             g.archive_run = lambda cfg, plan, announce=False: {"moved": [], "kept": [], "busy": True}
-            menu["free_space"]["cands"].append({"id": "work:e", "kind": "folder", "mb": 900, "path": "/x/e",
-                                                "root": "/x", "name": "e", "days": 30, "label": "e"})
-            res = g.free_space_move(self.cfg, menu, "work:e")
+            g.free_space_item_plan = saved[3]
+            res = g.free_space_move(self.cfg, {"free_space": {"cands": [row("work", "/a/Project", 40)],
+                                                              "volume": {"name": "My Passport"}}}, "work:/a/Project")
             self.assertIn("another move to the drive was still running", res["text"])
         finally:
-            g.archive_plan, g.archive_run, g.sample_system = saved
+            g.archive_plan, g.archive_run, g.sample_system, g.free_space_item_plan = saved
 
     def test_a_picked_file_moves_unless_it_is_still_being_written(self):
         import archive
@@ -3839,7 +3854,7 @@ class ClicksActTests(unittest.TestCase):
         started = []
 
         class Ops:
-            def start(self, cfg):
+            def start(self, cfg, plan=None):
                 started.append(1)
                 return "proc"
         saved = (archive.volumes, g.archive_plan, g.os.path.ismount, g.sample_system)
@@ -4172,8 +4187,57 @@ class GoodbyeTests(unittest.TestCase):
             script = g.goodbye_script(full=True, keep=g.archive_manifest())
             self.assertNotIn(f"'{g.LOG_DIR}'\n", script, "the diary folder itself is not removed")
             self.assertIn("! -name 'archive.jsonl'", script)
+            real_stat = g.Path.stat
+
+            def eio(self_, *a, **k):
+                if self_ == g.archive_manifest():
+                    raise OSError(5, "Input/output error")
+                return real_stat(self_, *a, **k)
+            g.Path.stat = eio
+            try:
+                self.assertEqual(g.keep_archive_record(), ("kept", g.archive_manifest()),
+                                 "a read error is not 'nothing was moved': the record stays")
+            finally:
+                g.Path.stat = real_stat
         finally:
             g.HOME, g.LOG_DIR = saved
+
+    def test_an_approved_run_moves_only_what_was_shown(self):
+        self.cfg = g.load_config(g.Path("/nonexistent"))
+        tmp = g.Path(tempfile.mkdtemp(dir=SANDBOX))
+        saved = (g.archive_plan, g.archive_run, g.LOG_DIR)
+        g.LOG_DIR = tmp
+        seen, ran = {}, []
+        shown = {"days": 30, "volume": {"name": "My Passport"},
+                 "move": [{"root": "/r", "name": "a", "path": "/r/a", "mb": 1}]}
+        cmd = []
+        try:
+            saved_popen = g.subprocess.Popen
+            g.subprocess.Popen = lambda c, **kw: cmd.append(c) or "proc"
+            try:
+                g.ArchiveOps().start(self.cfg, shown)
+            finally:
+                g.subprocess.Popen = saved_popen
+            approved = cmd[0][cmd[0].index("--approved") + 1]
+
+            def plan(cfg, days=None, to=None, only=None, roots=None):
+                seen.update(days=days, to=to, roots=roots)
+                return {"days": 30, "volume": {"name": to, "free_mb": 9e5, "base": "/Volumes/x"}, "why": "", "problems": [], "keep": [],
+                        "mb": 2, "move": [{"root": "/r", "name": "a", "path": "/r/a", "mb": 1, "age_days": 40},
+                                          {"root": "/r", "name": "b", "path": "/r/b", "mb": 1, "age_days": 40}]}
+            g.archive_plan = plan
+            g.archive_run = lambda cfg, p, announce=False, out=print: ran.append([c["name"] for c in p["move"]]) or {}
+            import contextlib
+            import io
+            args = g.argparse.Namespace(offer=None, list=False, restore=None, announce=True, yes=True, older_than=None,
+                                        to=None, only=None, root=None, second_copy=False, second_home=None, check=False,
+                                        approved=approved)
+            with contextlib.redirect_stdout(io.StringIO()):
+                g.archive_cmd(self.cfg, args)
+            self.assertEqual(seen, {"days": 30, "to": "My Passport", "roots": ["/r"]}, "the drive that was approved")
+            self.assertEqual(ran, [["a"]], "b became eligible after the question: it is not moved")
+        finally:
+            g.archive_plan, g.archive_run, g.LOG_DIR = saved
 
     def test_only_a_downloaded_app_offers_uninstall(self):
         ids = lambda: [e["id"] for e in g.menu_extra(g.load_config(g.Path("/nonexistent")))]
