@@ -5,6 +5,41 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## 1.4.7 (2026-12-13): the rest of Codex's second review
+
+From Codex's second review (log 5179), checked against the code:
+
+- **Chrome extension 0.5.0.** It now watches every frame of a page, so a draft in an embedded
+  editor keeps its tab awake. Unsent text is kept per form: sending a search box no longer
+  clears a letter in another form. A tab the extension has never heard from (open since before
+  it was added, or on a site whose access you withheld) is left alone. **Parking is off unless
+  you turn it on** in its settings. The store description fits Chrome's 132 characters. It says
+  hello to Guardian every ten minutes even with stepping aside off.
+- Guardian remembers when the extension last talked to it, across restarts, and offers "Add the
+  Chrome extension" only when it has not heard from it in two weeks.
+- **Unknown is not zero.** The disk census has one time budget, and a timed-out `du` is not
+  followed by a walk. A row with a path that answered an error, or a `du` that could not read
+  everything, is marked incomplete and left out of comparisons, so a folder that was unreadable
+  for a day no longer shows as gigabytes freed and then grown. Freed space counts only what was
+  really removed.
+- The daily tidy-up treats unknown free space as unknown (not as a full disk), and asks again
+  which apps are open just before clearing their caches.
+- An unreadable ledger, permission probe or scanned folder, a damaged ledger line or an
+  unreadable settings file no longer stop the helper. Events that cannot be written to a full
+  disk are held and written later.
+- **Updates:** the earlier kept version is replaced only once the new copy is complete; if the
+  replaced app cannot be moved, it stays next to the app and the menu offers it. **Go back**
+  copies the kept version first and only then moves the current one to the Trash.
+- **Menu clicks** carry an id the helper sends back with its answer. A click that could not be
+  handed over, or that the helper never picks up, ends the dialog's wait with a plain message
+  instead of "Copying..." for good.
+- **Install test** fails when the app or helper is not running, needs a fresh heartbeat, no
+  longer hands the updater a download link, and requires a kept previous version.
+- **Dashboard password:** a `DASHBOARD_PASSWORD` repository secret now becomes an encrypted
+  Worker secret on deploy, instead of a hash in the public settings file.
+- docs/CHROME_WEB_STORE.md: the listing, single purpose, why each permission, privacy answers
+  and the package to upload.
+
 ## 1.4.6 (2026-12-13): moves take exactly what you approved, and nothing they cannot bring back
 
 From Codex's second review (log 5179), checked against the code:

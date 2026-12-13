@@ -35,8 +35,11 @@ name (anything) and the password. The page lists feedback newest first, then eac
 day: how tight memory was, slow spells, what Guardian did, errors, disk space and the biggest
 apps. Click a Mac for its history and the exact summary it sent.
 
-To change the password: put the SHA-256 of the new one in `ADMIN_SHA256` in
-`server/wrangler.toml` (`printf '%s' 'new password' | shasum -a 256`) and push.
+To set or change the password: add (or update) the repository secret `DASHBOARD_PASSWORD`
+(Settings > Secrets and variables > Actions), then run Actions > Beta server > Run workflow. Only the
+password's SHA-256 reaches Cloudflare, as an encrypted Worker secret; the hash in
+`server/wrangler.toml` is then no longer deployed, and the run checks the new password works. Keep
+the password in a password manager: nothing else holds it.
 
 ## Deleting a tester's data
 

@@ -797,13 +797,19 @@ test("a newer copy in Guardian's folder: the extension reloads itself, once per 
   eq(c.state.reloads, 2, "a later version is a new reason");
 });
 
-test("step aside: switched off in Settings, or tidying switched off, Guardian is not even asked", async () => {
+test("step aside: switched off in Settings, or tidying switched off, nothing is done; Guardian only hears hello every ten minutes", async () => {
   for (const sync of [{ stepAside: false }, { enabled: false }]) {
+    at(BASE);
     const t = strip();
     const c = makeChrome({ tabs: Object.values(t), sync });
     c.state.guardian = { v: 1, lag: "severe" }; c.state.focused = false;
     await boot(c).pulse();
-    eq([fate(c, t.idle), c.state.asked], ["untouched", []], JSON.stringify(sync));
+    eq([fate(c, t.idle), c.state.asked.length], ["untouched", 1], JSON.stringify(sync) + ": hello, nothing done");
+    assert(!/aside=|why=/.test(c.state.asked[0]), "a hello carries no counts");
+    at(BASE + 5 * MIN); await boot(c).pulse();
+    eq(c.state.asked.length, 1, "not again within ten minutes");
+    at(BASE + 11 * MIN); await boot(c).pulse();
+    eq([fate(c, t.idle), c.state.asked.length], ["untouched", 2], "again after ten, still nothing done");
   }
 });
 

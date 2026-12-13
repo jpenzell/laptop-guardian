@@ -3,7 +3,9 @@ name: Beta server
 # Tests the beta server (server/) and deploys it to Cloudflare. Needs two repository secrets:
 # CLOUDFLARE_API_TOKEN (a token allowed to edit Workers and D1); CLOUDFLARE_ACCOUNT_ID only if
 # the token can reach more than one Cloudflare account. Without the token it only runs the tests.
-# docs/BETA.md has the steps.
+# DASHBOARD_PASSWORD (optional, recommended): the dashboard's password. When it is set, only its
+# SHA-256 goes to Cloudflare, as an encrypted Worker secret; the public hash in wrangler.toml is
+# not deployed. The password itself never appears in a log. docs/BETA.md has the steps.
 
 on:
   push:
@@ -24,6 +26,7 @@ jobs:
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -40,7 +43,16 @@ jobs:
         if: env.CLOUDFLARE_API_TOKEN != ''
         run: |
           [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || unset CLOUDFLARE_ACCOUNT_ID
+          if [ -n "$DASHBOARD_PASSWORD" ]; then
+            # the password's hash becomes a Worker secret instead of a public setting
+            sed -i '/^ADMIN_SHA256 *=/d' wrangler.toml
+          fi
           npx --yes wrangler@3.99.0 deploy
+      - name: Dashboard password as a Worker secret
+        if: env.CLOUDFLARE_API_TOKEN != '' && env.DASHBOARD_PASSWORD != ''
+        run: |
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || unset CLOUDFLARE_ACCOUNT_ID
+          printf '%s' "$DASHBOARD_PASSWORD" | sha256sum | cut -d' ' -f1 | npx --yes wrangler@3.99.0 secret put ADMIN_SHA256
       - name: Check the live server
         if: env.CLOUDFLARE_API_TOKEN != ''
         env:
@@ -52,6 +64,11 @@ jobs:
           check() { got=$(code "${@:3}"); echo "$1: $got (want $2)"; [ "$got" = "$2" ] || fail=1; }
           check "health" 200 "$URL/health"
           check "dashboard without password" 401 "$URL/admin"
+          check "dashboard with a wrong password" 401 -u "x:not-the-password" "$URL/admin"
+          if [ -n "$DASHBOARD_PASSWORD" ]; then
+            got=$(code -u "x:$DASHBOARD_PASSWORD" "$URL/admin")       # GitHub masks the secret in logs
+            echo "dashboard with the password: $got (want 200)"; [ "$got" = "200" ] || fail=1
+          fi
           check "empty check-in" 400 -X POST -H 'content-type: application/json' -d '{}' "$URL/v1/checkin"
           exit $fail
       - name: No Cloudflare token yet

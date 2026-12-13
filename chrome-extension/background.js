@@ -219,14 +219,23 @@ async function pulse(overrides = {}) {
   if (settings.enabled && settings.stepAside) {
     try { why = censusText(await census(settings, now)); } catch (e) { why = ""; }
   }
-  const status = settings.enabled && settings.stepAside ? await askGuardian(settings, why) : null;
+  // Stepping aside asks every minute. Otherwise (turned off, or the extension paused) it still
+  // says hello every ten minutes, so Guardian knows it is installed and does not offer to add it.
+  const acting = settings.enabled && settings.stepAside;
+  let due = acting;
+  if (!acting) {
+    const { lastHello = 0 } = await chrome.storage.session.get("lastHello");
+    due = now - lastHello >= 10 * 60000;
+    if (due) await chrome.storage.session.set({ lastHello: now });
+  }
+  const status = due ? await askGuardian(settings, why) : null;
   const link = { at: now, ok: !!status, lag: status ? status.lag : null };
   let stats = null;
   if (await reloadIfNewerHere(status)) {
     await chrome.storage.local.set({ guardian: link });
     return { link, stats, reloading: status.ext };
   }
-  if (status && (status.lag === "slow" || status.lag === "severe") && !(await chromeInFront())) {
+  if (acting && status && (status.lag === "slow" || status.lag === "severe") && !(await chromeInFront())) {
     const { lastAside = 0 } = await chrome.storage.session.get("lastAside");
     if (now - lastAside >= STEP_ASIDE_EVERY_MIN * 60000) {
       await chrome.storage.session.set({ lastAside: now });

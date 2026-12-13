@@ -33,7 +33,8 @@ Guardian, the shield's menu offers **This Mac's Guardian → Add the Chrome exte
 opens Chrome's Extensions page, the extension's folder and a window with the three steps
 (turn on Developer mode, click Load unpacked, pick the folder). Guardian keeps it up to date
 after that. Chrome calls it a developer extension because it is not in the Chrome Web Store
-during the beta.
+during the beta. It never puts a tab to sleep while something typed there is unsent. Closing
+old tabs into bookmarks ("parking") is off unless you turn it on in the extension's settings.
 
 Guardian works on macOS 12 or newer, on both Apple silicon and Intel Macs.
 

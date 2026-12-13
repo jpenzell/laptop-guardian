@@ -45,7 +45,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "1.4.6"
+VERSION = "1.4.7"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -4009,13 +4009,43 @@ def chrome_installed() -> bool:
     return any(p.is_dir() for p in (Path("/Applications/Google Chrome.app"), HOME / "Applications" / "Google Chrome.app"))
 
 
+def extension_seen_path() -> Path:
+    return LOG_DIR / "chrome-extension-seen"
+
+
+def extension_last_connected():
+    """When the extension last talked to Guardian, across restarts (None: never)."""
+    if LINK["seen"]:
+        return LINK["seen"]
+    try:
+        return float(extension_seen_path().read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def note_extension_seen(now: float):
+    """Remember that the extension is installed, at most once an hour (a file write)."""
+    LINK["seen"] = now
+    if now - LINK.get("saved_seen", 0) >= 3600:
+        LINK["saved_seen"] = now
+        try:
+            extension_seen_path().write_text(f"{now:.0f}\n")
+        except OSError:
+            pass
+
+
 def extension_missing(now: float = None) -> bool:
-    """Chrome is on this Mac, the extension folder is here, and in ten minutes of running the
-    helper has not heard from the extension: it is not added (or is turned off)."""
+    """Chrome is on this Mac, the extension folder is here, and the extension has not talked to
+    Guardian in ten minutes of running nor in the last two weeks: it was never added (or was
+    removed). An extension heard from before is not "missing" just because Chrome is closed
+    today, or because its own settings keep it quiet."""
     now = now or time.time()
     if not chrome_installed() or not bundled_extension_version():
         return False
-    return now - HELPER_STARTED >= 600 and now - LINK["seen"] > 600
+    last = extension_last_connected()
+    if last and now - last < 14 * 86400:
+        return False
+    return now - HELPER_STARTED >= 600
 
 
 EXTENSION_STEPS = (
@@ -4059,7 +4089,7 @@ def start_status_server(port: int):
             if path != "/status":
                 self.send_error(404)
                 return
-            LINK["seen"] = time.time()
+            note_extension_seen(time.time())
             said = parse_link_query(query)
             LINK["ext"] = said.get("v")     # none: a copy from before 0.3.2, which did not say
             if "why" in said:
@@ -4383,6 +4413,7 @@ def build_state(cfg: dict, snap: dict, menu: dict) -> dict:
         "lag": {"level": lag_level(s, cfg), "swapin_mb_s": s.get("swapin_mb_s"),
                 "decompress_mb_s": s.get("decompress_mb_s"), "by": s.get("blame") or []},
         "chrome_link_age": (round(time.time() - LINK["seen"]) if LINK["seen"] else None),
+        "chrome_last_connected": extension_last_connected(),
         "chrome_ext": LINK.get("ext"), "chrome_ext_here": bundled_extension_version(),
         "chrome_aside": LINK.get("aside_total", 0), "chrome_tabs": LINK.get("tabs"),
         "issues": issues, "busy": (bg.name or "") if bg is not None and bg.busy() else "",

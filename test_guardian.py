@@ -3849,6 +3849,12 @@ class ClicksActTests(unittest.TestCase):
             g.LINK["seen"] = g.time.time() - 30
             self.assertNotIn("chrome_ext_add", [e["id"] for e in g.menu_extra(self.cfg)], "it is talking to Guardian")
             g.LINK["seen"] = 0.0
+            g.note_extension_seen(g.time.time() - 3 * 86400)       # heard three days ago, then Chrome closed
+            g.LINK["seen"] = 0.0                                    # ...and the helper restarted since
+            self.assertNotIn("chrome_ext_add", [e["id"] for e in g.menu_extra(self.cfg)],
+                             "installed but quiet (Chrome closed, or its settings keep it quiet) is not missing")
+            self.assertAlmostEqual(g.extension_last_connected(), g.time.time() - 3 * 86400, delta=5)
+            g.extension_seen_path().unlink()
             g.HELPER_STARTED = g.time.time() - 60
             self.assertNotIn("chrome_ext_add", [e["id"] for e in g.menu_extra(self.cfg)],
                              "just started: give the extension time to ask")

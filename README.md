@@ -38,7 +38,7 @@ every change since, is in [CHANGELOG.md](CHANGELOG.md).
 | `scratch.py` | the disk side: census of app data folders in tiers, safe reclaim, swap-ceiling check | 17 tests |
 | `archive.py` | old work folders move to an external drive: copy, read the copy back, compare, then remove | 20 tests, plus a real move of 5 GB to a USB drive |
 | `guardian_mcp.py` | Guardian as an MCP tool server for Claude Desktop, Claude Code and Codex | driven over stdio by `test_mcp.py` |
-| `chrome-extension/` | tabs you are done with go to sleep; tabs untouched for days get parked as bookmarks | 64 logic checks that run on any Mac, plus 1 end-to-end run in real Chromium |
+| `chrome-extension/` | tabs you are done with go to sleep; if you turn it on, tabs untouched for days get parked as bookmarks | 64 logic checks that run on any Mac, plus 1 end-to-end run in real Chromium |
 
 The menu bar app opens in a Basic mode (what a non-technical owner needs) and has an
 Advanced mode behind one switch in its Settings. [PLAN.md](PLAN.md) holds the design and what
@@ -684,12 +684,14 @@ already tight. The extension in `chrome-extension/` does the two things that mat
 
 - **Sleep** tabs idle longer than an hour (`chrome.tabs.discard`): the tab stays in the
   strip, its memory is freed, it reloads when you click it.
-- **Park** tabs untouched for three days: bookmarked under "Guardian Parked / date", then
-  closed. Nothing is lost.
+- **Park** tabs untouched for three days, only if you turn parking on in its settings:
+  bookmarked under "Guardian Parked / date", then closed.
 
 It never touches the active tab, pinned tabs, private (incognito) tabs, tabs playing sound,
 or sites on the never-touch list (claude.ai, chatgpt.com, Meet, Zoom, Gmail, Calendar by
-default, because a conversation may be mid-run). Basic mode is one choice (gentle / normal /
+default, because a conversation may be mid-run). Nor a tab with something typed and not sent,
+in any frame of the page (editors often sit in an iframe), and not a tab the extension has not
+heard from at all (open since before it was added, or on a site whose access you withheld). Basic mode is one choice (gentle / normal /
 aggressive); advanced mode exposes the minutes and the list. The badge shows the tab count.
 
 Idle is measured from when you last had the tab in front. Chrome's own number is when you
