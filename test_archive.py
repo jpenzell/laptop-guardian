@@ -354,6 +354,24 @@ class CopyTests(Base):
         self.assertEqual(len(archive.on_drive(archive.read_manifest(self.manifest))), 2)
         self.assertEqual((self.root / archive.NOTE_NAME).read_text().count("bring it back:"), 2)
 
+    def test_a_single_file_moves_and_comes_back_the_same(self):
+        movie = self.home / "Downloads" / "talk recording.mov"
+        mk(movie, os.urandom(400_000))
+        os.chmod(movie, 0o444)
+        before = movie.read_bytes()
+        drive = self.tmp / "drive" / "Guardian Archive" / "Mac" / "Downloads"
+        r = archive.archive_one(self.cand(movie), drive, manifest=self.manifest, host="Mac")
+        self.assertTrue(r["ok"], r)
+        self.assertFalse(movie.exists(), "removed only after the copy was checked")
+        self.assertEqual(r.get("leftover"), 0)
+        row = archive.read_manifest(self.manifest)[0]
+        self.assertEqual((row["name"], row["entries"]), ("talk recording.mov", 1))
+        self.assertTrue(row["archive"].endswith("Downloads/talk recording.mov.tar"))
+        back = archive.restore(row, self.manifest, keep_free_mb=0)
+        self.assertTrue(back["ok"], back)
+        self.assertEqual(movie.read_bytes(), before)
+        self.assertIn("folders and files", (self.home / "Downloads" / archive.NOTE_NAME).read_text())
+
     def test_a_second_copy_is_checked_against_the_recorded_checksum(self):
         src = self.work_folder()
         archive.archive_one(self.cand(src), self.drive, manifest=self.manifest, host="Mac")

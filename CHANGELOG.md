@@ -5,6 +5,14 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## 1.4.5 (2026-12-13): Free up disk space moves files too
+
+- **Move it to the drive** now works for a file as well as a folder: the same checked copy (one
+  .tar with a recorded checksum, read back and compared byte for byte before the file is removed),
+  brought back with `guardian.py archive --restore NAME`. A file moves only when picked on its own
+  (never by "Move all"), and stays if it changed in the last hour, is an unfinished download, or
+  the drive lacks room; the dialog says which.
+
 ## 1.4.4 (2026-12-12): Free up disk space says how it went
 
 - After **Move it to the drive**, the dialog now ends with the outcome under its buttons (moved,

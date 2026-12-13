@@ -36,6 +36,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -44,7 +45,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "1.4.4"
+VERSION = "1.4.5"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -2377,7 +2378,7 @@ def big_items(folders: list, top: int = 12) -> list:
 # them: they are the owner's. On the first real Mac that left 19 GB free against a 20 GB floor
 # for weeks, with 9 GB of Downloads and 9.6 GB of old threads measured every six hours. This
 # dialog lists the biggest of them; a folder moves to the drive as a checked, restorable
-# archive on one click, a file is shown in Finder.
+# archive on one click, and so does a file (since 1.4.5); either can be shown in Finder first.
 
 def free_space_candidates(cfg: dict, plan: dict, big: list, sessions: dict = None, home: Path = None) -> list:
     """What could go, biggest first, at most twelve. `plan` is archive_plan(cfg) (work folders),
@@ -2422,13 +2423,13 @@ def free_space_dialog(cands: list, free_gb, floor_gb, volume) -> dict:
     else:
         intro = (f"{free_gb:.0f} GB free; Guardian's floor is {floor_gb} GB. Free disk is also the room swap can grow "
                  "into. These are the biggest things that are yours to decide. "
-                 + (f"A folder moves to {where} as a checked archive and can be brought back with one command. "
-                    if where else "Plug in an external drive to move folders; ")
-                 + "A file is shown in Finder for you to decide about.")
+                 + (f"Whatever you pick moves to {where} as a checked archive and can be brought back with one "
+                    "command. " if where else "Plug in an external drive to move things off this Mac; until then "
+                    "Show it in Finder lets you decide about each one."))
     buttons = [{"label": "Close", "do": "close"}]
     if cands:
         buttons.append({"label": "Show it in Finder", "do": "send", "action": "free_space_reveal"})
-    if where and folders:
+    if where and cands:
         # Never the Return key: the dialog can open while someone is typing elsewhere.
         buttons.append({"label": f"Move it to {where}", "do": "send", "action": "free_space_move",
                         "working": "Copying to the drive and checking the copy (this can take a while)..."})
@@ -2442,7 +2443,7 @@ def free_space_dialog(cands: list, free_gb, floor_gb, volume) -> dict:
                             "working": "Copying each folder to the drive and checking it..."})
     return {"heading": "Free up disk space", "intro": intro,
             "choices": {"label": "Biggest items", "items": [{"id": c["id"], "label": c["label"]} for c in cands]},
-            "footer": ("Nothing is deleted. A moved folder exists on the drive as one .tar with a recorded checksum; "
+            "footer": ("Nothing is deleted. A moved folder or file exists on the drive as one .tar with a recorded checksum; "
                        "`guardian.py archive --restore NAME` brings it back. Caches and old logs are cleared by Guardian "
                        "on its own and are not listed here."),
             "buttons": buttons}
@@ -2472,21 +2473,30 @@ def free_space_build(cfg: dict, menu: dict, show: bool = True) -> dict:
 
 
 def free_space_move(cfg: dict, menu: dict, picked: str, everything: bool = False) -> dict:
-    """Archive the picked folder (or every listed folder) with the same checked copy-then-remove
-    the archive feature uses. Files are never moved from here."""
+    """Archive the picked folder or file (or every listed unused folder) with the same checked
+    copy-then-remove the archive feature uses. A file moves only when picked on its own."""
     fs = menu.get("free_space") or {}
     cands = fs.get("cands") or []
-    chosen = [c for c in cands if c["kind"] == "folder"
-              and ((everything and c.get("days", 0) > 0) or c["id"] == picked)]
+    chosen = [c for c in cands if (c["kind"] == "folder" and everything and c.get("days", 0) > 0)
+              or c["id"] == picked]
     volume = fs.get("volume")
-    if not chosen and any(c["id"] == picked and c["kind"] == "file" for c in cands):
-        return {"text": "That one is a file, and Guardian only moves folders. Use Show it in Finder to look at "
-                        "it, then drag it to the Trash or to the drive yourself.", "moved": [], "ok": False}
     if not chosen or not volume:
-        return {"text": "Open \"Free up disk space\" again and pick a folder." if not chosen else
+        return {"text": "Open \"Free up disk space\" again and pick an item." if not chosen else
                 "No external drive is connected.", "moved": [], "ok": False}
     moved, kept = [], []
     for c in chosen:
+        if c["kind"] == "file":
+            plan, why = free_space_file_plan(c, volume)
+            if plan is None:
+                kept.append((Path(c["path"]).name, why))
+                continue
+            res = archive_run(cfg, plan, announce=False)
+            if res.get("busy"):
+                kept.append((Path(c["path"]).name, "another move to the drive was still running"))
+                continue
+            moved += res["moved"]
+            kept += [(r["name"], r["why"]) for r in res["kept"]]
+            continue
         plan = archive_plan(cfg, days=c["days"], only=[c["name"]], roots=[c["root"]], to=volume["name"])
         if not plan["move"] or plan["volume"] is None:
             kept.append((c["name"], plan.get("why") or "it changed since the list was made"))
@@ -2505,19 +2515,47 @@ def free_space_move(cfg: dict, menu: dict, picked: str, everything: bool = False
     why = dict(kept)
     left = []
     for c in cands:
-        if c in chosen and c["name"] in gone:
+        name = c.get("name") or Path(c["path"]).name
+        if c in chosen and name in gone:
             continue
-        if c in chosen and c["name"] in why:
-            c = dict(c, label=c.get("label", c["name"]).split(" \u2014 stayed")[0] + f" \u2014 stayed last time: {why[c['name']]}"[:200])
+        if c in chosen and name in why:
+            c = dict(c, label=c.get("label", name).split(" \u2014 stayed")[0] + f" \u2014 stayed last time: {why[name]}"[:200])
         left.append(c)
     fs["cands"] = left
     free = sample_system().get("disk_free_gb")
-    text = (f"Moved {len(moved)} folder{'s' if len(moved) != 1 else ''} ({mb / 1024:.1f} GB) to {volume['name']}, each "
+    text = (f"Moved {len(moved)} item{'s' if len(moved) != 1 else ''} ({mb / 1024:.1f} GB) to {volume['name']}, each "
             f"copy checked; {free} GB free now." if moved else "Nothing was moved.")
     if kept:
         text += " Stayed: " + "; ".join(f"{n} ({w})" for n, w in kept[:3]) + "."
     log_event("free_space", phase="moved", moved=len(moved), mb=mb, kept=kept[:5], volume=volume["name"])
     return {"text": text, "moved": moved, "ok": bool(moved)}
+
+
+PARTIAL_DOWNLOADS = (".crdownload", ".download", ".part", ".partial", ".opdownload")
+
+
+def free_space_file_plan(c: dict, volume: dict, now: float = None):
+    """(plan for archive_run, '') for one picked file, or (None, why it stays). A file still being
+    written (a download in progress, a disk image in use) stays: the copy would not match."""
+    import archive
+    p = Path(c["path"])
+    try:
+        st = p.lstat()
+    except OSError as e:
+        return None, "it is no longer there" if isinstance(e, FileNotFoundError) else f"it could not be read ({e.strerror or e})"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "it is not a regular file"
+    if p.name.lower().endswith(PARTIAL_DOWNLOADS):
+        return None, "it is a download that has not finished"
+    if (now or time.time()) - st.st_mtime < 3600:
+        return None, "it changed in the last hour, so it may still be in use"
+    mb = st.st_blocks * 512 // 1048576
+    vol, why = archive.pick_destination(archive.volumes(), volume["name"], st.st_size / 1048576)
+    if vol is None:
+        return None, why
+    cand = {"root": str(p.parent), "name": p.name, "path": str(p), "mb": mb,
+            "logical_mb": st.st_size // 1048576, "newest": st.st_mtime}
+    return {"move": [cand], "volume": vol, "mb": mb}, ""
 
 
 def free_space_reshow(cfg: dict, menu: dict, text: str, ok: bool) -> dict:

@@ -6,7 +6,9 @@ so the decisions can be checked without a Mac, pressure, or a real kill.
 """
 import json
 import os
+import time
 import unittest
+from pathlib import Path
 
 import guardian as g
 
@@ -3577,7 +3579,7 @@ class FreeSpaceTests(unittest.TestCase):
             self.assertIn("31.0 GB free now", res["text"])
             res = g.free_space_move(self.cfg, menu, "file:a")
             self.assertFalse(res["ok"], "a file is never moved from here")
-            self.assertIn("only moves folders", res["text"])
+            self.assertIn("a (it is no longer there)", res["text"], "a file is moved like a folder, when it is there")
             self.assertNotIn("work:b", [c["id"] for c in menu["free_space"]["cands"]],
                              "a moved folder leaves the list, so it is never offered again")
             calls.clear()
@@ -3599,6 +3601,50 @@ class FreeSpaceTests(unittest.TestCase):
             self.assertIn("another move to the drive was still running", res["text"])
         finally:
             g.archive_plan, g.archive_run, g.sample_system = saved
+
+    def test_a_picked_file_moves_unless_it_is_still_being_written(self):
+        import archive
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        old, fresh, partial = d / "movie.mov", d / "new.zip", d / "big.iso.crdownload"
+        for f in (old, fresh, partial):
+            f.write_bytes(b"x" * 4096)
+        t = time.time() - 3 * 86400
+        os.utime(old, (t, t))
+        os.utime(partial, (t, t))
+        saved = (archive.volumes, g.archive_run, g.sample_system)
+        archive.volumes = lambda: [{"name": "My Passport", "path": "/Volumes/My Passport", "free_mb": 900000}]
+        runs = []
+        g.archive_run = lambda cfg, plan, announce=False: (runs.append(plan) or
+                                                          {"moved": [{"name": plan["move"][0]["name"], "mb": 1}], "kept": []})
+        g.sample_system = lambda: {"disk_free_gb": 20.0}
+        try:
+            vol = {"name": "My Passport", "path": "/Volumes/My Passport"}
+            plan, why = g.free_space_file_plan({"path": str(old)}, vol)
+            self.assertEqual((plan["move"][0]["name"], plan["move"][0]["root"], why), ("movie.mov", str(d), ""))
+            self.assertEqual(plan["volume"]["base"], "/Volumes/My Passport")
+            self.assertIn("last hour", g.free_space_file_plan({"path": str(fresh)}, vol)[1])
+            self.assertIn("not finished", g.free_space_file_plan({"path": str(partial)}, vol)[1])
+            self.assertIn("no longer there", g.free_space_file_plan({"path": str(d / "gone")}, vol)[1])
+            archive.volumes = lambda: [{"name": "My Passport", "path": "/Volumes/My Passport", "free_mb": 1}]
+            self.assertIn("GB free", g.free_space_file_plan({"path": str(old)}, vol)[1], "a full drive says so")
+            archive.volumes = lambda: [{"name": "My Passport", "path": "/Volumes/My Passport", "free_mb": 900000}]
+            menu = {"free_space": {"cands": [
+                {"id": f"file:{old}", "kind": "file", "mb": 1, "path": str(old), "label": "movie"},
+                {"id": f"file:{fresh}", "kind": "file", "mb": 1, "path": str(fresh), "label": "new"}], "volume": vol}}
+            res = g.free_space_move(self.cfg, menu, f"file:{old}")
+            self.assertTrue(res["ok"])
+            self.assertIn("Moved 1 item", res["text"])
+            self.assertEqual([c["id"] for c in menu["free_space"]["cands"]], [f"file:{fresh}"])
+            res = g.free_space_move(self.cfg, menu, None, everything=True)
+            self.assertEqual(len(runs), 1, "Move all never takes a file")
+            res = g.free_space_move(self.cfg, menu, f"file:{fresh}")
+            self.assertFalse(res["ok"])
+            self.assertIn("stayed last time: it changed in the last hour", menu["free_space"]["cands"][0]["label"])
+            spec = g.free_space_dialog(menu["free_space"]["cands"], 18.0, 20, dict(vol, free_mb=900000))
+            self.assertIn("Move it to My Passport", [b["label"] for b in spec["buttons"]], "offered for a file too")
+        finally:
+            archive.volumes, g.archive_run, g.sample_system = saved
 
     def test_the_dialog_ends_with_the_outcome_and_the_daily_offer_does_not_repeat_itself(self):
         shown, saved = [], (g.show_dialog, g.free_space_build, g.sample_system, g.log_event)

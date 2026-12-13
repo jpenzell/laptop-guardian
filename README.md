@@ -240,9 +240,12 @@ when Claude quits. Guardian could refresh ChatGPT but had no lever on Claude. No
 
 The disk census measures Downloads, old Codex threads and work folders but never touched
 them. Now the shield has "Free up disk space": the biggest of those, one picker, and the
-buttons "Move it to <drive>" (a checked, restorable archive), "Move all folders" and "Show it
-in Finder" (for files, which Guardian never moves). Below the disk floor it opens by itself
-once a day while you are at the keyboard. `guardian.py disk --free` prints the same list.
+buttons "Move it to <drive>" (a checked, restorable archive, for a folder or a file), "Move all
+unused folders" and "Show it in Finder". A file moves only when picked on its own, and stays if
+it changed in the last hour or is an unfinished download. The dialog ends with what happened.
+Below the disk floor it opens by itself once a day while you are at the keyboard, unless the
+list is the same as last time. `guardian.py disk --free` prints the same list. Bring anything
+back with `guardian.py archive --restore NAME`.
 "A second copy of your archives" is a picker too: choose the second drive, click, done.
 
 ## The shield in the menu bar

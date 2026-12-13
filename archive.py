@@ -120,7 +120,10 @@ def walk_entries(src):
     agree on what the folder contains. Sockets, pipes and devices are skipped: not data.
     An unreadable directory raises instead of being silently treated as empty."""
     src = str(src)
-    yield src, os.lstat(src)
+    top = os.lstat(src)
+    yield src, top
+    if not stat.S_ISDIR(top.st_mode):
+        return                       # a single file: it is the whole archive
     for d, dirs, files in os.walk(src, followlinks=False, onerror=_raise):
         dirs.sort()
         links = [n for n in dirs if os.path.islink(os.path.join(d, n))]
@@ -460,6 +463,26 @@ def force_rmtree(path) -> int:
     return len(failed)
 
 
+def remove_file(path) -> int:
+    """Remove one file, unlocking it first if it is locked. Returns 1 if it is still there."""
+    for attempt in (1, 2):
+        try:
+            os.unlink(path)
+            return 0
+        except FileNotFoundError:
+            return 0
+        except OSError:
+            if attempt == 2:
+                return 1
+            try:
+                if hasattr(os, "lchflags"):
+                    os.lchflags(path, 0)
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+    return 1
+
+
 def read_manifest(path) -> list:
     out = []
     try:
@@ -504,9 +527,9 @@ def _note(root: str, row: dict, restore_hint: str):
         new = not p.exists()
         with p.open("a") as f:
             if new:
-                f.write("Guardian moved these folders to an external drive to free space on this Mac.\n"
-                        "Each was copied, the copy was read back and compared byte for byte, and only then\n"
-                        "was the folder removed here. Bring one back with the command on its line.\n\n")
+                f.write("Guardian moved these folders and files to an external drive to free space on this\n"
+                        "Mac. Each was copied, the copy was read back and compared byte for byte, and only\n"
+                        "then was it removed here. Bring one back with the command on its line.\n\n")
             f.write(f"{row['ts'][:16].replace('T', ' ')}  {row['name']}  ({row['mb'] / 1024:.1f} GB)  ->  "
                     f"{row['archive']}\n    bring it back: {restore_hint} {row['name']}\n")
     except OSError:
@@ -515,8 +538,8 @@ def _note(root: str, row: dict, restore_hint: str):
 
 def archive_one(cand: dict, folder: Path, manifest=None, restore_hint: str = "guardian.py archive --restore",
                 host: str = None) -> dict:
-    """Copy one folder to <folder>/<name>.tar, read the copy back, and only if it matches and
-    the folder did not change, remove the folder. Returns {'ok', 'name', 'why', ...}."""
+    """Copy one folder (or one file) to <folder>/<name>.tar, read the copy back, and only if it
+    matches and the original did not change, remove the original. Returns {'ok', 'name', 'why', ...}."""
     src = Path(cand["path"])
     res = {"ok": False, "name": src.name, "source": str(src), "why": "", "mb": cand.get("mb", 0)}
     part = None
@@ -557,7 +580,7 @@ def archive_one(cand: dict, folder: Path, manifest=None, restore_hint: str = "gu
     except OSError:
         pass
     _append(manifest, row)                 # recorded before anything is removed
-    left = force_rmtree(src)
+    left = force_rmtree(src) if stat.S_ISDIR(os.lstat(src).st_mode) else remove_file(src)
     _note(row["root"], row, restore_hint)
     res.update(ok=True, archive=str(tar_path), mb=row["mb"], entries=row["entries"],
                seconds=row["seconds"], leftover=left)
