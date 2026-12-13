@@ -68,6 +68,7 @@ struct GState {
     var lastTS: Double = 0
     var lastAction = ""
     var lastOK = true
+    var lastID = ""
     var refreshable: [String] = []
     var refreshBusy: [String: Int] = [:]
     var pageTS: Double = 0
@@ -139,6 +140,7 @@ func loadState(_ url: URL) -> GState? {
         s.lastAction = l["action"] as? String ?? ""
         s.lastTS = num(l["ts"]) ?? 0
         s.lastOK = (l["ok"] as? Bool) ?? true
+        s.lastID = l["id"] as? String ?? ""
     }
     if let p = d["page"] as? [String: Any] {
         s.pageTS = num(p["ts"]) ?? 0
@@ -479,6 +481,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var dialogStatus: NSTextField?
     private var dialogWaitingFor = ""       // a button sent this action; the dialog shows how it ends
     private var dialogSentAt: Double = 0
+    private var dialogWaitingID = ""        // ...as this request; the helper's answer carries it back
+    private var lastSentID = ""
     private var dialogPopup: NSPopUpButton?
     private var dialogChoiceIDs: [String] = []
     private var dialogButtons: [[String: Any]] = []
@@ -720,7 +724,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 args["thread"] = dialogChoiceIDs[popup.indexOfSelectedItem]
             }
             let working = b["working"] as? String ?? ""
-            send(action, args, note: working.isEmpty ? "Working..." : working)
+            guard let name = send(action, args, note: working.isEmpty ? "Working..." : working) else {
+                dialogSay("That could not be handed to Guardian's helper (its folder could not be written). "
+                          + "Nothing was done.", ok: false)
+                return
+            }
             if !working.isEmpty {
                 dialogSay(working)
                 for (i, view) in dialogButtonViews.enumerated()
@@ -728,6 +736,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 dialogPopup?.isEnabled = false
                 dialogWaitingFor = action
                 dialogSentAt = Date().timeIntervalSince1970
+                dialogWaitingID = lastSentID
+                let id = lastSentID
+                DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.dialogCheckOn(id, name) }
             }
         default:
             dialogWindow?.close()
@@ -775,12 +786,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// answer only reached the menu, so a move looked like it never happened.)
     func dialogHearsBack(_ s: GState) {
         guard !dialogWaitingFor.isEmpty, let w = dialogWindow, w.isVisible else { return }
-        guard s.lastAction == dialogWaitingFor, s.lastTS >= dialogSentAt - 2,
-              s.busy != "menu:\(dialogWaitingFor)", !s.lastText.isEmpty else { return }
+        // The answer to this very click (a helper too old to echo the id: same action, sent since)
+        let mine = s.lastID.isEmpty ? (s.lastAction == dialogWaitingFor && s.lastTS >= dialogSentAt - 2)
+                                    : s.lastID == dialogWaitingID
+        guard mine, s.busy != "menu:\(dialogWaitingFor)", !s.lastText.isEmpty else { return }
+        dialogDone(s.lastText, ok: s.lastOK)
+    }
+
+    func dialogDone(_ text: String, ok: Bool) {
         dialogWaitingFor = ""
-        dialogSay(s.lastText, ok: s.lastOK)
+        dialogWaitingID = ""
+        dialogSay(text, ok: ok)
         for view in dialogButtonViews { view.isEnabled = true }
         dialogPopup?.isEnabled = true
+    }
+
+    /// Still no answer: is the helper there at all? A request file nobody has picked up, or a
+    /// helper that has stopped writing its state, will never answer; say so and let the owner
+    /// try again, instead of a window that says "Copying..." for good.
+    func dialogCheckOn(_ id: String, _ name: String) {
+        guard !dialogWaitingID.isEmpty, dialogWaitingID == id, dialogWindow?.isVisible == true else { return }
+        let now = Date().timeIntervalSince1970
+        let unread = fm.fileExists(atPath: requestsURL.appendingPathComponent(name).path)
+        let stale = (state?.ts ?? 0) < now - 300       // written every cycle (at most 2 min apart)
+        if unread || stale {
+            try? fm.removeItem(at: requestsURL.appendingPathComponent(name))     // a late helper must not act on it
+            dialogDone("Guardian's helper is not answering, so nothing was done. Check that Guardian is on "
+                       + "(the shield's menu says), then try again.", ok: false)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in self?.dialogCheckOn(id, name) }
     }
 
     func reload() {
@@ -823,8 +858,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let here = Bundle.main.bundlePath
         let q = { (s: String) in "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let stamp = Int(Date().timeIntervalSince1970)
-        let script = "sleep 1; mkdir -p ~/.Trash && mv \(q(here)) ~/.Trash/Guardian-\(stamp).app "
-            + "&& /usr/bin/ditto \(q(previous.path)) \(q(here)) && open \(q(here))"
+        // Copy the kept version next to this one first; only once that copy is complete does this
+        // one go to the Trash. A copy that fails (a full disk) leaves this one where it was.
+        let staged = (here as NSString).deletingLastPathComponent + "/.Guardian-goingback.app"
+        let script = "sleep 1; rm -rf \(q(staged)); /usr/bin/ditto \(q(previous.path)) \(q(staged)) "
+            + "&& mkdir -p ~/.Trash && mv \(q(here)) ~/.Trash/Guardian-\(stamp).app && mv \(q(staged)) \(q(here)); "
+            + "rm -rf \(q(staged)); open \(q(here))"
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = ["-c", script]
@@ -994,11 +1033,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: requests
 
-    func send(_ action: String, _ args: [String: Any] = [:], note: String) {
+    /// Hand one click to the helper. Returns the request file's name, or nil when it could not
+    /// be written (then nothing will happen, and the caller must say so).
+    @discardableResult
+    func send(_ action: String, _ args: [String: Any] = [:], note: String) -> String? {
         var body = args
+        let id = UUID().uuidString
         body["action"] = action
         body["ts"] = Date().timeIntervalSince1970
-        guard let data = try? JSONSerialization.data(withJSONObject: body) else { return }
+        body["id"] = id
+        guard let data = try? JSONSerialization.data(withJSONObject: body) else { return nil }
         try? fm.createDirectory(at: requestsURL, withIntermediateDirectories: true)
         let name = "\(Int(Date().timeIntervalSince1970 * 1000))-\(action).json"
         let tmp = requestsURL.appendingPathComponent("." + name + ".tmp")
@@ -1010,13 +1054,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sentAt = Date().timeIntervalSince1970
             pendingAction = action
             pendingAt = sentAt
+            lastSentID = id
         } catch {
+            try? fm.removeItem(at: tmp)
             sentNote = "Could not send that to the helper."
             sentAt = Date().timeIntervalSince1970
+            return nil
         }
         for delay in [1.5, 4.0, 9.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.reload() }
         }
+        return name
     }
 
     func confirm(_ title: String, _ text: String, button: String) -> Bool {
@@ -1129,8 +1177,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             if !sentNote.isEmpty, Date().timeIntervalSince1970 - sentAt < 60 { menu.addItem(infoItem(sentNote)) }
             menu.addItem(ClosureItem("Open the log folder") { NSWorkspace.shared.open(logsURL) })
-            let previous = home.appendingPathComponent("Library/Application Support/Guardian/previous/Guardian.app")
-            if fm.fileExists(atPath: previous.path) && !Bundle.main.bundlePath.hasPrefix(previous.path) {
+            // Where the last update kept the version it replaced: normally Application Support; if
+            // that move failed (a full disk), it stayed next to this app under a hidden name.
+            let appDir = (Bundle.main.bundlePath as NSString).deletingLastPathComponent
+            let kept = [home.appendingPathComponent("Library/Application Support/Guardian/previous/Guardian.app"),
+                        URL(fileURLWithPath: appDir).appendingPathComponent(".Guardian-old.app")]
+            if let previous = kept.first(where: {
+                fm.fileExists(atPath: $0.appendingPathComponent("Contents/Info.plist").path)
+                    && !Bundle.main.bundlePath.hasPrefix($0.path) }) {
                 menu.addItem(ClosureItem("Go back to the previous version\u{2026}") { [weak self] in
                     self?.goBack(to: previous)
                 })

@@ -1817,6 +1817,15 @@ class MenuTests(unittest.TestCase):
             menu["background"].thread.join(10)
         return changed, menu
 
+    def test_the_answer_to_a_click_carries_its_id_back(self):
+        _c, menu = self.click({"action": "no-such-action", "id": "abc-123"})
+        _c, plain = self.click({"action": "no-such-action"})
+        if menu["last_action"] is not None:
+            self.assertEqual(menu["last_action"].get("id"), "abc-123")
+            self.assertNotIn("id", plain["last_action"] or {})
+        _c, menu = self.click({"action": "pause", "id": "p-1", "minutes": 1})
+        self.assertEqual((menu["last_action"] or {}).get("id"), "p-1")
+
     def test_tight_memory_is_quiet_and_a_critical_spell_speaks(self):
         procs = [P(1, "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", rss_mb=9000)]
         g.classify(procs, self.cfg, UID)
@@ -4533,6 +4542,28 @@ class AppUpdateTests(unittest.TestCase):
         prev = g.APP_SUPPORT / "previous" / "Guardian.app" / "Contents" / "MacOS" / "Guardian"
         self.assertEqual(prev.read_text(), "old", "the version that worked is kept, to go back to")
         self.assertTrue(any(c[:2] == ["hdiutil", "detach"] for c in self.calls), "the disk image is closed again")
+
+    def test_if_the_old_version_cannot_be_moved_aside_the_earlier_kept_copy_and_the_old_one_both_survive(self):
+        earlier = g.APP_SUPPORT / "previous" / "Guardian.app"
+        shutil.rmtree(earlier, ignore_errors=True)
+        self.make_app(earlier, "0.0.1", "earlier")
+        real_move = shutil.move
+
+        def disk_full(src, dst, *a, **k):
+            if "previous" in str(dst):
+                g.Path(dst).mkdir(parents=True)          # a copy that got part way, then the disk filled
+                raise OSError(28, "No space left on device")
+            return real_move(src, dst, *a, **k)
+        with mock.patch("shutil.move", disk_full):
+            rec = self.update()
+        self.assertTrue(rec["ok"], rec)
+        self.assertEqual(self.marker(), "new")
+        self.assertEqual((earlier / "Contents" / "MacOS" / "Guardian").read_text(), "earlier",
+                         "the copy kept last time is not thrown away for one that never arrived")
+        kept = g.Path(rec["previous"])
+        self.assertEqual((kept / "Contents" / "MacOS" / "Guardian").read_text(), "old",
+                         "the version just replaced is still somewhere, and the record says where")
+        shutil.rmtree(earlier, ignore_errors=True)
 
     def test_a_different_developer_is_refused_and_the_old_app_stays(self):
         self.team["new"] = "ZZZZZ99999"

@@ -4530,7 +4530,9 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
     bg = menu.get("background")
 
     def say(text: str, ok: bool = True):
-        menu["last_action"] = {"ts": time.time(), "action": action, "text": text, "ok": ok}
+        # The click's id comes back with its answer, so the menu knows which click it answers.
+        menu["last_action"] = {"ts": time.time(), "action": action, "text": text, "ok": ok,
+                               **({"id": req["id"]} if isinstance(req.get("id"), str) else {})}
         menu["dirty"] = True
         log_event("menu", action=action, result=text, ok=ok)
 
@@ -5352,18 +5354,27 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
 
     disk_hist = deque(maxlen=400)
     ledger = read_ledger(1)
-    last_ledger = datetime.fromisoformat(ledger[-1]["ts"]).timestamp() if ledger else 0.0
+    try:          # a damaged last line means "no baseline yet", never "cannot start"
+        last_ledger = datetime.fromisoformat(ledger[-1]["ts"]).timestamp() if ledger else 0.0
+    except (KeyError, TypeError, ValueError):
+        last_ledger = 0.0
     last_drop_alert = 0.0
     quit_state = {}
     guard = None
     up_since = time.time()
     beta_tried = 0.0
-    cfg_mtime = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.exists() else None
+    try:
+        cfg_mtime = CONFIG_PATH.stat().st_mtime
+    except OSError:
+        cfg_mtime = None
     last_hygiene = None
-    for e in reversed(read_events(48)):
-        if e["kind"] == "hygiene":
-            last_hygiene = datetime.fromisoformat(e["ts"]).timestamp()
-            break
+    try:
+        for e in reversed(read_events(48)):
+            if e.get("kind") == "hygiene":
+                last_hygiene = datetime.fromisoformat(e["ts"]).timestamp()
+                break
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
     last_cycle = time.time()
     rotated_day = None
     menu["update"] = {"behind": None, "checked": 0.0, "remote": None}
@@ -6371,23 +6382,43 @@ def app_update_in_place(chk: dict, app: Path = None, run=_run, download=_downloa
         shutil.rmtree(staged, ignore_errors=True)
         rec["why"] = f"the app could not be replaced ({e.strerror or type(e).__name__})"
         return rec
-    # Keep the version that worked, so a new one that will not start can be undone from the menu
-    # ("Go back to the previous version" appears when the helper is not running).
-    prev = APP_SUPPORT / "previous" / "Guardian.app"
-    try:
-        shutil.rmtree(prev, ignore_errors=True)
-        prev.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(old), str(prev))
-    except OSError:
-        shutil.rmtree(old, ignore_errors=True)
+    kept = keep_previous_app(old)
     shutil.rmtree(work, ignore_errors=True)
-    rec.update(ok=True, version=new_version)
-    log_event("update", app_update=True, version=new_version, app=str(app))
+    rec.update(ok=True, version=new_version, previous=str(kept) if kept else "")
+    log_event("update", app_update=True, version=new_version, app=str(app), previous=rec["previous"])
     if relaunch:
         run(["killall", "Guardian"], timeout=20)
         time.sleep(2)
         run(["open", str(app)], timeout=30)
     return rec
+
+
+def keep_previous_app(old: Path):
+    """Keep the version that worked, so a new one that will not start can be undone from the menu
+    ("Go back to the previous version" appears when the helper is not running). The earlier kept
+    copy is replaced only once the new one is complete in its place: a move that fails half way
+    (a full disk) must never leave no copy to go back to. If it cannot be moved at all, it stays
+    where it is, next to the app (the menu looks there too). Returns where it is, or None."""
+    prev_dir = APP_SUPPORT / "previous"
+    prev, incoming = prev_dir / "Guardian.app", prev_dir / "Guardian.app.incoming"
+    complete = lambda p: (p / "Contents" / "Info.plist").is_file() and (p / "Contents" / "MacOS").is_dir()
+    try:
+        prev_dir.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(incoming, ignore_errors=True)
+        shutil.move(str(old), str(incoming))
+        if complete(incoming):
+            shutil.rmtree(prev, ignore_errors=True)
+            os.replace(incoming, prev)
+            return prev
+    except OSError as e:
+        log_event("error", error=repr(e), job="keep-previous-app")
+    for p in (old, incoming, prev):
+        try:
+            if p.is_dir() and complete(p):
+                return p
+        except OSError:
+            continue
+    return None
 
 
 def setup_from_app(resources: Path, app: Path, autopilot: str = "keep", say=print, launchd=None) -> dict:

@@ -2,6 +2,9 @@
 # check Apple accepts it, drag it into Applications, let it set itself up, send feedback, then
 # uninstall from the menu. A second job installs an older release and clicks "Update Guardian".
 # Menu clicks are made the way the shield makes them: a request file the helper picks up.
+# What this cannot do: answer the welcome window (a person clicks it; here the same setup command
+# it runs is run directly), or test a Mac without Apple's command line tools or one that refuses
+# a permission. Those stay on the by-hand list in docs/TESTERS.md.
 name: Install test
 
 on:
@@ -9,7 +12,7 @@ on:
     inputs:
       update_from:
         description: "Older release to install before clicking Update"
-        default: "v1.4.1"
+        default: "v1.4.6"
       only:
         description: "Run one job only: fresh, update or extension (empty: all)"
         default: ""
@@ -53,18 +56,36 @@ jobs:
           grep -q "source=Notarized Developer ID" /tmp/app.txt
           codesign -dv /Applications/Guardian.app 2>&1 | grep -E "Authority=Developer ID Application|TeamIdentifier"
           defaults read /Applications/Guardian.app/Contents/Info CFBundleShortVersionString
-      - name: First launch sets Guardian up (as the app does after the welcome question)
+      - name: First launch opens the app and its welcome window
+        run: |
+          set -euo pipefail
+          open /Applications/Guardian.app
+          sleep 15
+          pgrep -lx Guardian || { echo "THE APP DID NOT STAY OPEN ON FIRST LAUNCH"; exit 1; }
+          perl -e 'alarm 20; exec @ARGV' screencapture -x "$RUNNER_TEMP/welcome.png" || true
+          pkill -x Guardian || true; sleep 2
+      - name: Set Guardian up as the welcome window's answer does (no person here to click it)
         run: |
           set -euo pipefail
           H=/Applications/Guardian.app/Contents/Resources/helper
           /usr/bin/python3 "$H/guardian.py" setup --from-app "$H" --app /Applications/Guardian.app --autopilot off
           ls ~/Library/LaunchAgents/
           for i in $(seq 1 45); do [ -f ~/Library/Logs/guardian/state.json ] && break; sleep 2; done
-          test -f ~/Library/Logs/guardian/state.json && echo "helper is running and writing its state"
+          test -f ~/Library/Logs/guardian/state.json || { echo "THE HELPER NEVER WROTE ITS STATE"; exit 1; }
           launchctl print gui/$(id -u)/local.guardian | grep -E "state =|pid =" || true
+          # a fresh heartbeat, not one left from a moment ago: the state is rewritten every cycle
+          first=$(python3 -c "import json,os; print(json.load(open(os.path.expanduser('~/Library/Logs/guardian/state.json')))['ts'])")
+          for i in $(seq 1 45); do
+            now=$(python3 -c "import json,os; print(json.load(open(os.path.expanduser('~/Library/Logs/guardian/state.json')))['ts'])")
+            python3 -c "import sys; sys.exit(0 if float('$now') > float('$first') else 1)" && break; sleep 2
+          done
+          python3 -c "import sys; sys.exit(0 if float('$now') > float('$first') else 1)" \
+            || { echo "THE HELPER STOPPED WRITING ITS STATE"; exit 1; }
+          echo "helper is running and its state is fresh"
           # the login item opens the menu bar app; it must start and stay up without a window in the way
           ( open -g /Applications/Guardian.app & ) ; sleep 10
-          pgrep -lx Guardian && echo "menu bar app is running" || echo "MENU BAR APP NOT RUNNING"
+          pgrep -lx Guardian || { echo "MENU BAR APP NOT RUNNING"; exit 1; }
+          echo "menu bar app is running"
       - name: Check-up
         run: /usr/bin/python3 ~/"Library/Application Support/Guardian/code/guardian.py" doctor || true
       - name: The shield's menu offers what a tester needs
@@ -150,17 +171,9 @@ jobs:
               [ "$v" = "$want" ] && [ "$c" = "$want" ] && break 2
               sleep 4
             done
+            # Only the installed copy's own click counts: it has to find the release by itself (since
+            # 1.4.2 it falls back to the public release page when GitHub's API refuses the address).
             echo "attempt $attempt: not updated yet"
-            if [ "$attempt" = 1 ] && grep -q "could not reach GitHub" ~/Library/Logs/guardian/events.jsonl; then
-              # GitHub's own Macs share addresses that use up the API's 60 requests an hour. Hand the
-              # installed version's updater the release found here, and let it do the rest itself.
-              echo "GitHub refused this Mac's address; running the installed updater with the release found here"
-              tag=$(gh api repos/${{ github.repository }}/releases/latest --jq .tag_name)
-              dmg=$(gh api repos/${{ github.repository }}/releases/latest --jq '.assets[] | select(.name=="Guardian.dmg") | .browser_download_url')
-              cd ~/"Library/Application Support/Guardian/code"
-              /usr/bin/python3 -c "import guardian as g, json; print(json.dumps(g.app_update_in_place({'behind': 1, 'remote': '$tag', 'dmg': '$dmg', 'url': 'https://github.com/${{ github.repository }}/releases/latest'}), default=str))"
-              cd - >/dev/null
-            fi
           done
           echo "app now: $v  helper code now: $c  (wanted $want)"
           echo "--- requests waiting:"; ls -la "$d" || true
@@ -173,8 +186,9 @@ jobs:
           ls ~/"Library/Application Support/Guardian/" || true
           prev=~/"Library/Application Support/Guardian/previous/Guardian.app"
           [ -d "$prev" ] && echo "previous version kept for going back: $(defaults read "$prev/Contents/Info" CFBundleShortVersionString)" \
-            || echo "no previous version kept (an updater from before 1.4.1 deletes it)"
+            || { echo "NO PREVIOUS VERSION KEPT TO GO BACK TO"; exit 1; }
           [ "$v" = "$want" ] && [ "$c" = "$want" ]
+          pgrep -lx Guardian || { echo "THE UPDATED MENU BAR APP IS NOT RUNNING"; exit 1; }
 
   extension:
     name: Add the Chrome extension (macos-15)
