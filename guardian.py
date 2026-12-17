@@ -45,7 +45,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "1.4.8"
+VERSION = "1.4.9"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -286,6 +286,12 @@ DEFAULT_CONFIG = {
     "beta": {"server": BETA_SERVER, "share": None, "asked": 0.0, "checkin_hours": 20},
     "ai": {
         "command": "auto",
+        # The automatic diagnosis after a bad day is off unless the owner turns it on. For a month it
+        # ran every day on an 8 GB Mac that has pressure episodes every day: a run in the owner's AI
+        # app each day, an AI process started when memory was already short, and settings that
+        # drifted (it raised the disk floor to 40 GB on a Mac that cannot reach 20). "Ask the AI
+        # what is slowing this Mac" in the menu still runs one whenever the owner wants it.
+        "auto": False,
         "auto_after_episodes": 3,
         "max_runs_per_day": 1,
         "timeout_seconds": 240,
@@ -299,7 +305,6 @@ TUNABLE = {
     "interval_seconds": (15, 120),
     "notify_cooldown_seconds": (120, 7200),
     "pressure_warn_level": (2, 4),
-    "disk_floor_gb": (10, 100),
     "cpu.runaway_pct": (70, 100),
     "cpu.sustain_seconds": (120, 3600),
     "renderers.memory_mb": (1000, 8000),
@@ -391,6 +396,44 @@ def apply_config_change(changes: dict, why: str) -> dict:
                             "changes": changes, "before": before}) + "\n")
     log_event("config", why=why, changes=changes)
     return after
+
+
+def undo_ai_disk_floor() -> bool:
+    """The diagnosis used to be allowed to set the disk floor, and on the first Mac it raised it
+    from 20 GB to 40 GB while 13 GB was free: a warning that never clears and clean-ups that cannot
+    reach it. If the floor in the config is one a diagnosis put there, put back what it replaced.
+    A floor the owner chose (any other change in the history) is left alone."""
+    try:
+        cur = json.loads(CONFIG_PATH.read_text())
+        rows = [json.loads(ln) for ln in CONFIG_HISTORY.read_text().splitlines() if ln.strip()]
+    except (OSError, ValueError):
+        return False
+    if not isinstance(cur, dict) or "disk_floor_gb" not in cur:
+        return False
+    last = next((r for r in reversed(rows) if "disk_floor_gb" in (r.get("changes") or {})), None)
+    if not last or not str(last.get("why", "")).startswith("auto-tuning from") \
+            or last["changes"]["disk_floor_gb"] != cur["disk_floor_gb"]:
+        return False
+    first = last                     # walk back through consecutive diagnosis changes to the owner's value
+    for r in reversed(rows[:rows.index(last)]):
+        if "disk_floor_gb" not in (r.get("changes") or {}):
+            continue
+        if not str(r.get("why", "")).startswith("auto-tuning from"):
+            break
+        first = r
+    was = (first.get("before") or {}).get("disk_floor_gb")
+    after = dict(cur)
+    if was is None:
+        after.pop("disk_floor_gb")
+    else:
+        after["disk_floor_gb"] = was
+    CONFIG_PATH.write_text(json.dumps(after, indent=2) + "\n")
+    with CONFIG_HISTORY.open("a") as f:
+        f.write(json.dumps({"ts": datetime.now().isoformat(timespec="seconds"),
+                            "why": "disk floor set by a diagnosis put back",
+                            "changes": {"disk_floor_gb": was}, "before": cur}) + "\n")
+    log_event("config", why="disk floor set by a diagnosis put back", was=cur["disk_floor_gb"], now=was)
+    return True
 
 
 def undo_config_change():
@@ -3758,6 +3801,23 @@ def note_writers(cfg: dict) -> list:
     return out
 
 
+def claude_answer(exe: str, args: list, timeout: float, run=None, stdin: str = None):
+    """Ask the claude command-line tool one thing: (answer, finished process). No saved session:
+    every run used to be kept as a conversation under the home folder and listed in Claude's
+    history. Run in an empty folder, and an older tool that does not know the flag is asked
+    again without it (the environment setting asks for the same thing)."""
+    import tempfile
+    env = dict(ai_env(), CLAUDE_CODE_SKIP_PROMPT_HISTORY="1")
+    with tempfile.TemporaryDirectory(prefix="guardian-ai-") as tmp:
+        def go(extra):
+            return (run or subprocess.run)([exe] + args + extra, input=stdin, capture_output=True, text=True,
+                                           timeout=timeout, env=env, cwd=tmp)
+        out = go(["--no-session-persistence"])
+        if out.returncode != 0 and "no-session-persistence" in ((out.stderr or "") + (out.stdout or "")):
+            out = go([])
+    return (out.stdout or "").strip() or (out.stderr or "").strip(), out
+
+
 def codex_answer(exe: str, prompt: str, timeout: float, run=None):
     """Ask ChatGPT's Codex engine one thing and get its last message: (answer, finished process).
     No saved session (it must not show up as a thread), no user config (no plug-ins or tool
@@ -3800,10 +3860,8 @@ def handoff_note(thread: dict, cfg: dict, run=None, writer: str = None) -> dict:
     timeout = cfg["ai"]["timeout_seconds"]
     try:
         if key == "claude":
-            cmd = [exe, "-p", "Write the hand-off note described in the input.", "--output-format", "text"]
-            out = (run or subprocess.run)(cmd, input=prompt, capture_output=True, text=True,
-                                          timeout=timeout, env=ai_env(), cwd=str(HOME))
-            answer = out.stdout.strip() or out.stderr.strip()
+            answer, out = claude_answer(exe, ["-p", "Write the hand-off note described in the input.",
+                                              "--output-format", "text"], timeout, run, stdin=prompt)
         else:
             answer, out = codex_answer(exe, prompt, timeout, run)
         why = ask_failure(out.returncode, answer)
@@ -4410,6 +4468,8 @@ def build_state(cfg: dict, snap: dict, menu: dict) -> dict:
         "attention": worst if worst in ("crit", "warn") else "none", "headline": headline,
         "top": [dict({"key": g["key"], "gb": round(g["rss_mb"] / 1024, 1), "n": g["n"]},
                      **({"vm_gb": round(g["vm_mb"] / 1024, 1)} if g.get("vm_mb") else {})) for g in snap["groups"][:6]],
+        "parts": {g["key"]: app_parts(snap.get("procs"), g["key"])
+                  for g in snap["groups"][:2] if g["rss_mb"] >= 1536 and g["n"] > 1},
         "lag": {"level": lag_level(s, cfg), "swapin_mb_s": s.get("swapin_mb_s"),
                 "decompress_mb_s": s.get("decompress_mb_s"), "by": s.get("blame") or []},
         "chrome_link_age": (round(time.time() - LINK["seen"]) if LINK["seen"] else None),
@@ -4472,6 +4532,23 @@ def menu_extra(cfg: dict) -> list:
         {"id": "set", "label": "Share an anonymous daily health summary", "args": {"key": "share", "value": not share_on},
          "checked": share_on},
     ] if beta_server(cfg) else [])
+
+
+def app_parts(procs, key: str, top: int = 5) -> list:
+    """What an app's memory is made of, by process name: [{"name", "gb", "n"}], biggest first.
+    "ChatGPT 6.0 GB" does not say whether its engine, its windows or forty small helpers hold it,
+    and what to do about it differs. Names of the app's own programs only, never arguments."""
+    sums = {}
+    for p in procs or []:
+        if getattr(p, "key", None) != key:
+            continue
+        name = os.path.basename(p.comm or "") or "?"
+        if getattr(p, "chrome_type", None) and "(" not in name:
+            name = f"{name} ({p.chrome_type})"
+        mb, n = sums.get(name, (0.0, 0))
+        sums[name] = (mb + p.rss_kb / 1024, n + 1)
+    rows = sorted(sums.items(), key=lambda kv: -kv[1][0])[:top]
+    return [{"name": k[:40], "gb": round(mb / 1024, 1), "n": n} for k, (mb, n) in rows if mb >= 100]
 
 
 def write_state(state: dict):
@@ -5323,6 +5400,8 @@ def parse_simulate(spec: str) -> dict:
 
 def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict = None):
     LOG_DIR.mkdir(parents=True, exist_ok=True)
+    if not once and not dry_run and not simulate and undo_ai_disk_floor():
+        cfg = load_config()
     engine = Engine(cfg)
     background = None if once else Background()
     log_event("start", version=VERSION, mode=cfg["mode"], interval=cfg["interval_seconds"], dry_run=dry_run)
@@ -5534,7 +5613,7 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                 ai.update(day=today, runs=0)
             # AI diagnosis after a bad day, at most N real diagnoses a day. It runs on the
             # worker (the CLI can take minutes); a failure does not use up the day's run.
-            if engine.episodes_today >= cfg["ai"]["auto_after_episodes"] and \
+            if cfg["ai"].get("auto") and engine.episodes_today >= cfg["ai"]["auto_after_episodes"] and \
                     ai["runs"] < cfg["ai"]["max_runs_per_day"] and engine.episode is None and \
                     time.time() >= ai["retry_after"] and not background.busy() and \
                     not is_app_install() and not diagnosis_writer_missing(cfg, ai, today):
@@ -5929,9 +6008,8 @@ def ask(cfg: dict, hours: float = 24, quiet: bool = False, outcome: dict = None)
     for name, exe in candidates:
         try:
             if name == "claude":
-                out = subprocess.run([exe, "-p", prompt, "--output-format", "text"], capture_output=True, text=True,
-                                     timeout=cfg["ai"]["timeout_seconds"], env=ai_env(), cwd=str(HOME))
-                answer = out.stdout.strip() or out.stderr.strip()
+                answer, out = claude_answer(exe, ["-p", prompt, "--output-format", "text"],
+                                            cfg["ai"]["timeout_seconds"])
             else:
                 answer, out = codex_answer(exe, prompt, cfg["ai"]["timeout_seconds"])
             why = ask_failure(out.returncode, answer)
@@ -6809,6 +6887,9 @@ def mirror_text(cfg: dict, doctor_text: str = "") -> str:
                   f"{round((st.get('swap_used_mb') or 0) / 1024, 1)} GB; lag {((st.get('lag') or {}).get('level'))}",
                   f"- Disk: {st.get('disk_free_gb')} GB free (floor {st.get('disk_floor_gb')} GB)",
                   "- Biggest: " + ", ".join(f"{t['key']} {t['gb']} GB" for t in (st.get("top") or [])[:5]),
+                  *[f"- Inside {app}: " + ", ".join(f"{r['name']} {r['gb']} GB" + (f" ({r['n']})" if r["n"] > 1 else "")
+                                                    for r in rows)
+                    for app, rows in (st.get("parts") or {}).items() if rows],
                   "- Needs a look: " + ("; ".join(i["title"] for i in st.get("issues") or []) or "nothing"),
                   f"- Chrome extension: running {st.get('chrome_ext') or 'unknown'}, on disk {st.get('chrome_ext_here')}, "
                   + (f"last asked {st.get('chrome_link_age')}s before" if st.get("chrome_link_age") is not None
@@ -6844,6 +6925,20 @@ def mirror_text(cfg: dict, doctor_text: str = "") -> str:
             else:
                 lines.append(f"- {e['ts']}: not shown again: same list as before")
         lines.append("")
+    week = read_events(24 * 7)
+    asks = [e for e in week if e.get("kind") == "ask" and e.get("result") in ("ok", "failed")][-8:]
+    if asks:
+        lines += ["## AI diagnoses, last 7 days", ""] + [
+            f"- {e['ts']}: {'written' if e['result'] == 'ok' else 'failed'} by "
+            f"{WRITER_NAMES.get(e.get('via'), e.get('via') or 'no AI')}"
+            + (f" ({e['reason']})" if e.get("reason") else "") for e in asks] + [""]
+    changed = [e for e in week if e.get("kind") == "config"][-8:]
+    if changed:
+        lines += ["## Settings changed, last 7 days", ""] + [
+            f"- {e['ts']}: {str(e.get('why'))[:80]}: "
+            + (", ".join(k if isinstance(v, (str, list)) and "/" in str(v) else f"{k}={v}"   # never a path
+                         for k, v in flatten(e.get("changes") or {}).items())[:160] or "undone")
+            for e in changed] + [""]
     errs = [e for e in read_events(72) if e.get("kind") == "error"][-8:]
     if errs:
         lines += ["## Errors, last 3 days", ""] + [f"- {e['ts']}: {e.get('job') or ''} {str(e.get('error'))[:200]}"

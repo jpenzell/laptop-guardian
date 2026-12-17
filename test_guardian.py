@@ -3073,6 +3073,98 @@ class AutopilotTests(unittest.TestCase):
         msg = g.record_ask_outcome(ai, {"result": "ok", "path_name": "diagnosis-x.md"}, 95000.0, "d+1")
         self.assertEqual((ai["runs"], msg), (1, "Diagnosis written to diagnosis-x.md"))
 
+    # ---- found after a month on two Macs: a run in the owner's AI app every day, and a disk floor
+    # ---- the diagnosis raised to 40 GB on a Mac with 13 GB free
+
+    def test_an_apps_memory_is_broken_down_by_its_own_program_names(self):
+        def proc(pid, comm, mb, key, args=""):
+            p = g.Proc(pid, 1, pid, 501, 0.0, mb * 1024, 100, 1, comm, args)
+            p.key, p.chrome_type = key, ("renderer" if "--type=renderer" in args else None)
+            return p
+        procs = [proc(1, "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", 600, "ChatGPT"),
+                 proc(2, "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex", 3900, "ChatGPT",
+                      "codex app-server --secret /Users/x/private"),
+                 proc(3, "/x/Codex Helper", 700, "ChatGPT", "--type=renderer"),
+                 proc(4, "/x/Codex Helper", 500, "ChatGPT", "--type=renderer"),
+                 proc(5, "/x/tiny", 20, "ChatGPT"), proc(6, "/Applications/Claude.app/Contents/MacOS/Claude", 900, "Claude")]
+        parts = g.app_parts(procs, "ChatGPT")
+        self.assertEqual(parts, [{"name": "codex", "gb": 3.8, "n": 1}, {"name": "Codex Helper (renderer)", "gb": 1.2, "n": 2},
+                                 {"name": "ChatGPT", "gb": 0.6, "n": 1}])
+        self.assertNotIn("private", g.json.dumps(parts))             # names, never arguments
+        self.assertEqual(g.app_parts(None, "ChatGPT"), [])
+
+    def test_the_automatic_diagnosis_is_off_unless_the_owner_turns_it_on(self):
+        self.assertIs(g.load_config(g.Path("/nonexistent"))["ai"]["auto"], False)
+        src = g.Path(g.__file__).read_text()
+        self.assertIn('if cfg["ai"].get("auto") and engine.episodes_today >=', src)
+
+    def test_claude_is_asked_without_a_saved_session_in_an_empty_folder(self):
+        seen = []
+
+        def run(cmd, **kw):
+            seen.append((cmd, kw))
+            return g.subprocess.CompletedProcess(cmd, 0, "the answer\n", "")
+        answer, out = g.claude_answer("/x/claude", ["-p", "hi", "--output-format", "text"], 30, run)
+        self.assertEqual(answer, "the answer")
+        cmd, kw = seen[0]
+        self.assertIn("--no-session-persistence", cmd)
+        self.assertEqual(kw["env"]["CLAUDE_CODE_SKIP_PROMPT_HISTORY"], "1")
+        self.assertNotEqual(g.Path(kw["cwd"]).resolve(), g.HOME.resolve())     # not a conversation under home
+        self.assertIn("guardian-ai-", kw["cwd"])
+
+    def test_an_older_claude_that_does_not_know_the_flag_is_asked_again_without_it(self):
+        seen = []
+
+        def run(cmd, **kw):
+            seen.append(cmd)
+            if "--no-session-persistence" in cmd:
+                return g.subprocess.CompletedProcess(cmd, 1, "", "error: unknown option '--no-session-persistence'")
+            return g.subprocess.CompletedProcess(cmd, 0, "fine", "")
+        answer, out = g.claude_answer("/x/claude", ["-p", "hi"], 30, run)
+        self.assertEqual((answer, out.returncode, len(seen)), ("fine", 0, 2))
+        self.assertNotIn("--no-session-persistence", seen[1])
+
+    def test_a_real_failure_is_not_retried(self):
+        seen = []
+
+        def run(cmd, **kw):
+            seen.append(cmd)
+            return g.subprocess.CompletedProcess(cmd, 1, "", "Not logged in")
+        answer, out = g.claude_answer("/x/claude", ["-p", "hi"], 30, run)
+        self.assertEqual((answer, len(seen)), ("Not logged in", 1))
+
+    def test_a_diagnosis_may_not_move_the_disk_floor(self):
+        auto, review = g.split_tuning({"disk_floor_gb": 40, "notify_cooldown_seconds": 600})
+        self.assertEqual(auto, {"notify_cooldown_seconds": 600})
+        self.assertEqual(review, {"disk_floor_gb": 40})
+
+    def test_a_disk_floor_a_diagnosis_set_is_put_back(self):
+        g.apply_config_change({"mode": "act"}, "setup: autopilot on")
+        g.apply_config_change({"disk_floor_gb": 30}, "auto-tuning from claude diagnosis a.md")
+        g.apply_config_change({"disk_floor_gb": 40, "interval_seconds": 45}, "auto-tuning from codex diagnosis b.md")
+        g.apply_config_change({"refresh": {"apps": {"ChatGPT": "auto"}}}, "menu: ChatGPT auto")
+        self.assertTrue(g.undo_ai_disk_floor())
+        cfg = g.json.loads(g.CONFIG_PATH.read_text())
+        self.assertNotIn("disk_floor_gb", cfg)                       # back to the default, 20
+        self.assertEqual(g.load_config(g.CONFIG_PATH)["disk_floor_gb"], 20)
+        self.assertEqual(cfg["interval_seconds"], 45)                # its other tuning stays
+        self.assertEqual(cfg["refresh"]["apps"]["ChatGPT"], "auto")  # and so does what the owner chose
+        self.assertFalse(g.undo_ai_disk_floor())                     # once
+        last = g.undo_config_change()                                # and it can be undone like any change
+        self.assertEqual(last["before"]["disk_floor_gb"], 40)
+
+    def test_a_disk_floor_the_owner_chose_is_left_alone(self):
+        g.apply_config_change({"disk_floor_gb": 30}, "auto-tuning from claude diagnosis a.md")
+        g.apply_config_change({"disk_floor_gb": 15}, "config --set")
+        self.assertFalse(g.undo_ai_disk_floor())
+        self.assertEqual(g.load_config(g.CONFIG_PATH)["disk_floor_gb"], 15)
+        g.CONFIG_PATH.unlink()
+        self.assertFalse(g.undo_ai_disk_floor())                     # no config: nothing to do, no error
+        g.CONFIG_PATH.write_text('{"disk_floor_gb": 25}')
+        g.apply_config_change({"disk_floor_gb": 40}, "auto-tuning from claude diagnosis c.md")
+        self.assertTrue(g.undo_ai_disk_floor())
+        self.assertEqual(g.load_config(g.CONFIG_PATH)["disk_floor_gb"], 25)       # what the owner had before it
+
     def test_split_tuning_only_auto_applies_bounded_numeric_thresholds(self):
         suggestion = {
             "notify_cooldown_seconds": 1800,                 # tunable, in range
@@ -4037,16 +4129,31 @@ class MirrorTests(unittest.TestCase):
                        "swap_used_mb": 5120, "lag": {"level": "none"}, "disk_free_gb": 19.4, "disk_floor_gb": 20,
                        "top": [{"key": "Claude", "gb": 5.5}, {"key": "Google Chrome", "gb": 2.1}],
                        "issues": [{"title": "Only 19 GB of disk is free"}], "chrome_ext": "0.4.0",
-                       "chrome_ext_here": "0.4.0", "chrome_link_age": 30, "update_behind": 0})
+                       "chrome_ext_here": "0.4.0", "chrome_link_age": 30, "update_behind": 0,
+                       "parts": {"Claude": [{"name": "Claude Helper (renderer)", "gb": 3.1, "n": 4},
+                                            {"name": "Claude", "gb": 0.6, "n": 1}]}})
         self.event(g.datetime.now(), "error", error="OSError(1)", job="mirror")
         path = g.mirror_write(self.cfg)
         self.assertEqual(path, folder / f"{g.HOSTNAME}.md")
         text = path.read_text()
         for needle in (f"# Guardian on {g.HOSTNAME}", f"Version: {g.VERSION}", "\"Memory is tight\"", "Claude 5.5 GB",
                        "Disk: 19.4 GB free (floor 20 GB)", "Needs a look: Only 19 GB of disk is free",
+                       "Inside Claude: Claude Helper (renderer) 3.1 GB (4), Claude 0.6 GB",
                        "## Last 7 days", "## Report", "## Errors, last 3 days", "OSError(1)"):
             self.assertIn(needle, text)
         self.assertEqual(sorted(p.name for p in folder.iterdir()), [f"{g.HOSTNAME}.md"], "no temp file left behind")
+        # which AI wrote a diagnosis and what any setting changed to, so the next look does not guess
+        self.event(g.datetime.now(), "ask", result="ok", via="codex", path="x")
+        self.event(g.datetime.now(), "ask", result="failed", via="claude", reason="not logged in")
+        self.event(g.datetime.now(), "config", why="auto-tuning from codex diagnosis d.md",
+                   changes={"disk_floor_gb": 40, "archive": {"roots": ["/Users/someone/Secret Project"]}})
+        text = g.mirror_write(self.cfg).read_text()
+        self.assertIn("## AI diagnoses, last 7 days", text)
+        self.assertIn("written by ChatGPT", text)
+        self.assertIn("failed by Claude (not logged in)", text)
+        self.assertIn("disk_floor_gb=40", text)
+        self.assertIn("archive.roots", text)
+        self.assertNotIn("Secret Project", text)             # a setting that is a path shows its name only
         named = dict(self.cfg, mirror={"enabled": True, "folder": str(self.tmp / "elsewhere"), "hours": 1})
         self.assertEqual(g.mirror_write(named), self.tmp / "elsewhere" / f"{g.HOSTNAME}.md")
         self.assertFalse(self.cfg["mirror"]["enabled"], "off until the owner turns it on")

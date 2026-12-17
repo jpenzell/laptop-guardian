@@ -19,8 +19,10 @@ It does three things the usual "memory cleaner" apps don't:
 3. **Learns your machine.** It keeps a diary (one line about every 30 s, every decision with its
    reason). `guardian ask` hands that diary to Claude Code or Codex and gets back a plain
    English diagnosis, a one-time to-do list, and a config change you review before it is
-   applied. After a bad day (three pressure episodes) it does this on its own and leaves a
-   diagnosis file for you.
+   applied. It does this when you ask (the menu, or `guardian ask`). It can also do it on its
+   own after a bad day (three pressure episodes) if you set `ai.auto` to true; that is off by
+   default, because on a small Mac every day is a bad day and it became a run in your AI app
+   every day.
 
 **Testing it?** Start with [docs/TESTERS.md](docs/TESTERS.md): installing, what it does to
 your Mac, how to pause or remove it, and how to send feedback. The rest of this page is for
@@ -104,9 +106,11 @@ needed, turns on act mode, and adds two things nudge/act alone do not do:
   start) it clears old logs and Trash, and clears rebuildable caches when they add up to
   more than 5 GB or the disk has less free space than twice your RAM. Caches of an app
   that is running are left alone until it quits.
-- **Bounded self-tuning.** After a bad day (three pressure episodes) it asks Claude Code or
-  Codex for a diagnosis. Numeric thresholds the diagnosis suggests (cooldowns, idle times,
-  memory limits) are applied on the spot, each within a fixed range. Anything else it
+- **Bounded self-tuning.** When a diagnosis runs in autopilot, numeric thresholds it suggests
+  (cooldowns, idle times, memory limits) are applied on the spot, each within a fixed range.
+  The disk floor is not one of them: a diagnosis once raised it to 40 GB on a Mac with 13 GB
+  free, so it is yours to set, and a floor a diagnosis had set is put back when the helper
+  starts. The automatic diagnosis after a bad day is off unless `ai.auto` is true. Anything else it
   suggests, such as a kill switch or a mode change, waits in `suggested-config.json` for
   you. Every change is logged and `guardian.py config --undo` reverts the last one.
 
@@ -397,8 +401,9 @@ python3 guardian.py threads         # agent threads written recently, with the s
   expired ("OAuth session expired and could not be refreshed") and the daily diagnosis
   failed twice. When the first AI is not signed in, and only then, the other one this Mac
   has is asked: in practice the Codex engine inside the ChatGPT app, run with no saved
-  session, no user config and a read-only sandbox. The diagnosis file says which one wrote
-  it and why. Any other failure stays a failure, and an AI named in `ai.command` is never
+  session, no user config and a read-only sandbox. The `claude` tool is asked the same way:
+  no saved session, in an empty folder, so a diagnosis or a hand-off note does not show up
+  as a conversation in Claude's history. The diagnosis file says which one wrote it and why. Any other failure stays a failure, and an AI named in `ai.command` is never
   swapped for another.
 - **Pages come to the front.** The thread list, the fresh-thread steps, the check-up, the
   report and the diagnosis used to be opened by the helper, a background program, and so

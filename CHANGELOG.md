@@ -5,6 +5,25 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## 1.4.9 (2026-12-17): no more daily AI runs; the diagnosis no longer moves the disk floor
+
+From a month of status pages from two Macs:
+
+- **The automatic AI diagnosis is off unless you turn it on** (`ai.auto`). It ran after any day
+  with three pressure episodes, which on an 8 GB Mac is every day: a run in the owner's AI app
+  each day, started when memory was already short. "Ask the AI what is slowing this Mac" in
+  the menu and `guardian ask` still run one on request.
+- **A diagnosis can no longer change the disk floor.** One raised it from 20 GB to 40 GB on a
+  Mac with 13 GB free, which made "Only 13 GB of disk is free" permanent. A floor that a
+  diagnosis set is put back to what it replaced when the helper starts; a floor the owner
+  chose is left alone.
+- **Asking Claude leaves no saved conversation.** The `claude` tool is now run with
+  `--no-session-persistence` in an empty folder (and asked again without the flag if it is too
+  old to know it), as ChatGPT's engine already was with `--ephemeral`.
+- **The status page says more about the AI apps:** what the biggest app's memory is made of
+  ("Inside ChatGPT: codex 3.8 GB, ..."), which AI wrote each diagnosis, and every settings
+  change in the last week.
+
 ## 1.4.8 (2026-12-13): a failed move says which file and which disk
 
 The first real move to a drive stopped with "[Errno 5] Input/output error" and nothing else.
