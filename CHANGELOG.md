@@ -5,6 +5,33 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## 1.5.0 (unreleased): when the sum is the problem; clearing and moving without a drive
+
+From a week on an 8 GB Mac running Claude, ChatGPT, Chrome and Xcode at once: memory was tight
+85% of the time, nothing was done for the last three and a half days because no single app was
+over its own limit, and the disk reached 3.2 GB free and then ran out.
+
+- **The biggest unused app is named when memory stays tight.** After 20 minutes of pressure,
+  the largest ordinary app that has not been in front or busy for 90 minutes gets a line on
+  the shield with a Quit button (the same as Cmd+Q: the app asks about unsaved work). Never
+  automatic; AI apps, browsers and anything in `protect` are never named. `idle_apps`.
+- **A booted iOS Simulator is one line, not 200 "other" programs,** and an unused one can be
+  shut down from the shield (`devtools.simulator`: `ask`, `auto` or `never`).
+- **Disk emergency under 5 GB free** (`disk.emergency_gb`): the shield goes red, Guardian says
+  so hourly, clears caches every half hour, offers "Free up disk space" every four hours, and
+  may refresh an AI app set to auto at 1.5 GB, because quitting an app is what returns swap.
+- **"Free up disk space" can clear what rebuilds itself.** Xcode's build products and device
+  support files (8.5 GB on that Mac) are rows with a "Clear it" button, only while Xcode is
+  closed. Device support is its own row in the disk report.
+- **It can move things to Dropbox when no drive is connected.** The checked archive is written
+  into the Dropbox folder; once Dropbox has uploaded it, Guardian asks macOS to keep it online
+  only, which is when the space comes back, and says so. The move needs room for the copy
+  first. Restore works as before. Only the Dropbox folder macOS manages
+  (`~/Library/CloudStorage`) qualifies; iCloud Drive is not offered yet. `archive.cloud`.
+- **A watched work folder is no longer offered whole.** `~/Documents/Codex` (16.6 GB, changed
+  that day) was the first row; only its unused sub-folders are rows now.
+- **`guardian status` counts agent sessions** and the helper programs each one started.
+
 ## 1.4.9 (2026-12-17): no more daily AI runs; the diagnosis no longer moves the disk floor
 
 From a month of status pages from two Macs:

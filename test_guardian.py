@@ -4742,5 +4742,372 @@ class AppUpdateTests(unittest.TestCase):
         self.assertEqual(chk["behind"], 1)
 
 
+SIM_DEV = "/Users/j/Library/Developer/CoreSimulator/Devices/B91E/data"
+SIM_RT = ("/Library/Developer/CoreSimulator/Volumes/iOS_23C54/Library/Developer/CoreSimulator/Profiles/Runtimes/"
+          "iOS 27.2.simruntime/Contents/Resources/RuntimeRoot")
+XCODE = "/Applications/Xcode.app/Contents/MacOS/Xcode"
+
+
+class SumTests(unittest.TestCase):
+    """1.5.0: when the sum is the problem. A week on an 8 GB Mac: tight 85% of the time, Xcode the
+    biggest app in 36 of 39 episodes, a simulator booted for fourteen days counted as 'other', and
+    nothing done for three and a half days because no single app was over its limit."""
+
+    def setUp(self):
+        self.cfg = g.load_config(g.Path("/nonexistent"))
+        self.cfg["mode"] = "act"
+
+    def procs(self, xcode_cpu=0.5):
+        raw = [P(10, XCODE, rss_mb=2000, cpu=xcode_cpu, age=14 * 86400),
+               P(20, "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/launchd_sim",
+                 f"launchd_sim {SIM_DEV}/var/run/launchd_bootstrap.plist", rss_mb=10, age=14 * 86400),
+               P(21, SIM_RT + "/usr/libexec/backboardd", ppid=20, rss_mb=900),
+               P(22, SIM_RT + "/System/Library/CoreServices/SpringBoard.app/SpringBoard", ppid=20, rss_mb=800),
+               P(23, SIM_DEV + "/Containers/Bundle/Application/AB/MyApp.app/MyApp", ppid=20, rss_mb=700),
+               P(24, "/System/Library/AssetsV2/com_apple_MobileAsset_iOSSimulatorRuntime/x.asset/AssetData/Restore/"
+                     "a.dmg/iOS.simruntime/Contents/Resources/RuntimeRoot/usr/libexec/locationd", ppid=20, rss_mb=50),
+               P(30, CHROME, rss_mb=2300, cpu=20),
+               P(40, "/Applications/Slack.app/Contents/MacOS/Slack", rss_mb=900, cpu=0.2),
+               P(50, "/Applications/Notes.app/Contents/MacOS/Notes", rss_mb=200, cpu=0.0)]
+        return g.classify(raw, self.cfg, UID)
+
+    def groups(self, **kw):
+        procs = self.procs(**kw)
+        return procs, g.aggregate(procs, self.cfg)
+
+    def test_everything_inside_a_simulator_is_one_line(self):
+        procs, groups = self.groups()
+        sim = [p for p in procs if p.cls == "simulator"]
+        self.assertEqual({p.pid for p in sim}, {20, 21, 22, 23, 24},
+                         "its launchd, its system services, an app under test, a runtime under /System")
+        grp = next(x for x in groups if x["key"] == g.SIM_KEY)
+        self.assertEqual((grp["n"], grp["rss_mb"]), (5, 2460))
+        self.assertEqual(next(x for x in groups if x["key"] == "Xcode")["class"], "gui_app")
+
+    def test_the_services_left_after_a_shutdown_are_not_a_booted_simulator(self):
+        raw = [P(60, "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/XPCServices/"
+                     "com.apple.CoreSimulator.CoreSimulatorService.xpc/Contents/MacOS/com.apple.CoreSimulator.CoreSimulatorService",
+                 rss_mb=600)]
+        procs = g.classify(raw, self.cfg, UID)
+        self.assertEqual(procs[0].cls, "simulator")
+        self.assertIsNone(g.simulator_state(procs, g.aggregate(procs, self.cfg), {}, 1000.0))
+
+    def test_a_simulator_is_offered_only_when_unused_and_memory_is_tight(self):
+        procs, groups = self.groups()
+        st, t0 = {}, 1_000_000.0
+        g.idle_track(st, groups, "Simulator", t0, self.cfg, True)
+        sim = g.simulator_state(procs, groups, st, t0 + 3600)
+        self.assertEqual((sim["n"], sim["mb"]), (5, 2460))
+        self.assertGreaterEqual(sim["up_s"], 14 * 86400)
+        self.assertTrue(g.simulator_due(sim, sample(level=2), self.cfg), "an hour since either was in front")
+        self.assertFalse(g.simulator_due(sim, sample(level=1), self.cfg), "memory is fine: leave it")
+        g.idle_track(st, groups, "Xcode", t0 + 3500, self.cfg, True)       # Xcode in front counts as using it
+        self.assertFalse(g.simulator_due(g.simulator_state(procs, groups, st, t0 + 3600), sample(level=2), self.cfg))
+        self.cfg["devtools"]["simulator"] = "never"
+        self.assertFalse(g.simulator_due(sim, sample(level=2), self.cfg))
+
+    def test_auto_shuts_it_down_once_and_ask_only_says_so(self):
+        procs, groups = self.groups()
+        snap = {"procs": procs, "groups": groups, "sample": sample(level=2), "quiet": ""}
+        calls, t0 = [], 1_000_000.0
+        st = g.idle_track({}, groups, "Google Chrome", t0, self.cfg, True)
+        with mock.patch.object(g, "notify") as said, mock.patch.object(g, "log_event"):
+            self.assertEqual(g.idle_tick(self.cfg, snap, st, t0 + 3600, shutdown=lambda: calls.append(1) or (True, "")),
+                             ["said:" + g.SIM_KEY], "ask is the default: a notification, no shutdown")
+            self.assertEqual(calls, [])
+            self.assertEqual(g.idle_tick(self.cfg, snap, st, t0 + 3700), [], "said once, not every sample")
+            self.cfg["devtools"]["simulator"] = "auto"
+            did = g.idle_tick(self.cfg, snap, st, t0 + 3800, shutdown=lambda: calls.append(1) or (True, ""))
+            self.assertEqual((did, calls), (["simulator:shutdown"], [1]))
+            self.cfg["mode"] = "nudge"
+            st["told"].clear()
+            g.idle_tick(self.cfg, snap, st, t0 + 9000, shutdown=lambda: calls.append(1) or (True, ""))
+            self.assertEqual(calls, [1], "acting unasked is for act mode only")
+            self.assertIn("shield", said.call_args[0][1])
+
+    def test_the_tool_is_asked_politely_and_a_refusal_is_reported(self):
+        seen = []
+        ok = lambda cmd: seen.append(cmd) or mock.Mock(returncode=0, stderr="")        # noqa: E731
+        self.assertEqual(g.simulator_shutdown(run=ok), (True, ""))
+        self.assertEqual(seen, [["xcrun", "simctl", "shutdown", "all"]])
+        bad = lambda cmd: mock.Mock(returncode=72, stderr="xcrun: error: unable to find utility \"simctl\"\n")   # noqa: E731
+        self.assertEqual(g.simulator_shutdown(run=bad), (False, 'xcrun: error: unable to find utility "simctl"'))
+
+    def test_the_biggest_unused_app_is_named_only_after_memory_stayed_tight(self):
+        _procs, groups = self.groups()
+        st, t0 = {}, 1_000_000.0
+        g.idle_track(st, groups, "Google Chrome", t0, self.cfg, True)
+        self.assertIsNone(g.idle_app_pick(st, groups, self.cfg, t0 + 60), "first seen counts as used now")
+        for i in range(1, 200):                                   # 100 minutes, Chrome in front throughout
+            g.idle_track(st, groups, "Google Chrome", t0 + 30 * i, self.cfg, True)
+        pick = g.idle_app_pick(st, groups, self.cfg, t0 + 6000)
+        self.assertEqual((pick["app"], pick["mb"]), ("Xcode", 2000), "bigger than Slack, and Chrome is protected")
+        self.assertEqual(int(pick["idle_s"]), 6000)
+        self.assertEqual(g.how_long(pick["tight_s"]), "2 hours")
+        st["snooze"] = {"Xcode": t0 + 9000}
+        self.assertEqual(g.idle_app_pick(st, groups, self.cfg, t0 + 6000)["app"], "Slack", "not Xcode again today")
+        self.cfg["idle_apps"]["never"] = ["Slack"]
+        self.assertIsNone(g.idle_app_pick(st, groups, self.cfg, t0 + 6000), "Notes is too small to be worth it")
+
+    def test_an_app_in_front_or_busy_or_a_calm_mac_resets_the_clock(self):
+        _procs, groups = self.groups()
+        st, t0 = {}, 1_000_000.0
+        g.idle_track(st, groups, "Google Chrome", t0, self.cfg, True)
+        g.idle_track(st, groups, "Xcode", t0 + 5900, self.cfg, True)              # looked at Xcode just now
+        self.assertEqual(g.idle_app_pick(st, groups, self.cfg, t0 + 6000)["app"], "Slack")
+        _p, busy = self.groups(xcode_cpu=60)                                       # Xcode is building
+        st = g.idle_track({}, busy, "Google Chrome", t0, self.cfg, True)
+        g.idle_track(st, busy, "Google Chrome", t0 + 5990, self.cfg, True)
+        self.assertEqual(g.idle_app_pick(st, busy, self.cfg, t0 + 6000)["app"], "Slack")
+        st = g.idle_track({}, groups, "Google Chrome", t0, self.cfg, True)
+        g.idle_track(st, groups, "Google Chrome", t0 + 5000, self.cfg, False)      # memory eased
+        g.idle_track(st, groups, "Google Chrome", t0 + 5030, self.cfg, True)
+        self.assertIsNone(g.idle_app_pick(st, groups, self.cfg, t0 + 6000), "tight for 16 minutes, not 20")
+        st = g.idle_track({}, groups, "Google Chrome", t0, self.cfg, True)
+        self.cfg["idle_apps"]["offer"] = False
+        self.assertIsNone(g.idle_app_pick(st, groups, self.cfg, t0 + 9000))
+
+    def test_refreshable_and_ai_apps_are_never_named(self):
+        raw = [P(1, "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", rss_mb=1900),
+               P(2, "/Applications/Claude.app/Contents/MacOS/Claude", rss_mb=1200),
+               P(3, "/Applications/Dropbox.app/Contents/MacOS/Dropbox", rss_mb=800)]
+        groups = g.aggregate(g.classify(raw, self.cfg, UID), self.cfg)
+        st = g.idle_track({}, groups, "Finder", 0.0, self.cfg, True)
+        self.assertIsNone(g.idle_app_pick(st, groups, self.cfg, 86400.0))
+
+    def test_the_shield_lists_both_and_the_click_quits_only_what_was_named(self):
+        procs, groups = self.groups()
+        t0 = time.time() - 7200
+        st = g.idle_track({}, groups, "Google Chrome", t0, self.cfg, True)
+        snap = {"procs": procs, "groups": groups, "sample": dict(sample(level=2), ts=time.time()), "quiet": ""}
+        menu = {"idle": st, "snap": snap}
+        with mock.patch.object(g, "extension_stale", return_value=None):
+            issues = {i["id"]: i for i in g.build_issues(self.cfg, snap, menu)}
+        self.assertEqual(issues["simulator"]["action"]["id"], "simulator_shutdown")
+        self.assertEqual(issues["simulator"]["severity"], "warn")
+        self.assertIn("2.4 GB in 5 programs", issues["simulator"]["title"])
+        self.assertEqual(issues["idle:Xcode"]["action"], {"id": "quit_app", "label": "Quit Xcode", "args": {"app": "Xcode"}})
+        self.assertIn("2 hours", issues["idle:Xcode"]["title"])
+        asked = []
+        with mock.patch.object(g, "quit_app", side_effect=lambda app: asked.append(app) or (True, "")), \
+                mock.patch.object(g, "log_event"):
+            g.handle_request({"action": "quit_app", "app": "Slack"}, self.cfg, menu)
+            self.assertEqual(asked, [], "only the app the shield named")
+            self.assertFalse(menu["last_action"]["ok"])
+            g.handle_request({"action": "quit_app", "app": "Xcode"}, self.cfg, menu)
+            self.assertEqual(asked, ["Xcode"])
+            self.assertIn("unsaved work", menu["last_action"]["text"])
+            g.handle_request({"action": "quit_app", "app": "Xcode"}, self.cfg, menu)
+            self.assertEqual(asked, ["Xcode"], "asked once; it is snoozed for the day")
+
+    def test_quit_refuses_anything_that_is_not_a_plain_app_name(self):
+        ran = []
+        run = lambda cmd: ran.append(cmd) or mock.Mock(returncode=0, stderr="")      # noqa: E731
+        self.assertEqual(g.quit_app('Xcode" to quit\ndo shell script "x', run=run)[0], False)
+        self.assertEqual(ran, [])
+        self.assertEqual(g.quit_app("Final Cut Pro", run=run), (True, ""))
+        self.assertEqual(ran[0][-1], 'tell application "Final Cut Pro" to quit')
+
+    def test_agent_sessions_are_counted_with_what_each_started(self):
+        cc = "/Users/j/Library/Application Support/Claude/claude-code/2.1/claude.app/Contents/MacOS/claude"
+        raw = [P(1, "/Applications/Claude.app/Contents/MacOS/Claude", rss_mb=500),
+               P(2, cc, ppid=1, rss_mb=200), P(3, "/usr/bin/python3", "python3 guardian_mcp.py", ppid=2, rss_mb=20),
+               P(4, "/Users/j/.local/bin/uv", "uv tool uvx mcp-proxy", ppid=2, rss_mb=10),
+               P(5, "/usr/bin/python3", "python3 mcp-proxy", ppid=4, rss_mb=30),
+               P(6, cc, ppid=1, rss_mb=150), P(7, "/usr/bin/python3", "python3 guardian_mcp.py", ppid=6, rss_mb=20),
+               P(8, "/opt/homebrew/bin/codex", "codex", ppid=900, rss_mb=100)]
+        rows = g.ai_sessions(g.classify(raw, self.cfg, UID))
+        self.assertEqual(rows[0], {"app": "Claude", "sessions": 2, "helpers": 4, "mb": 430})
+        self.assertEqual(rows[1], {"app": "codex (Terminal)", "sessions": 1, "helpers": 0, "mb": 100})
+
+
+class DiskEmergencyTests(unittest.TestCase):
+    """The Mac that reached 3.2 GB free with 9.5 GB of swap and then 'No space left on device'."""
+
+    def setUp(self):
+        self.cfg = g.load_config(g.Path("/nonexistent"))
+        self.cfg["mode"] = "act"
+
+    def test_under_the_line_it_clears_every_half_hour_and_speaks_every_hour(self):
+        eng = g.Engine(self.cfg)
+        t0 = 1_000_000.0
+        with mock.patch.object(g, "menu_installed", return_value=True):
+            first = eng.step(sample(disk=3.2, ts=t0), [])
+            self.assertEqual([(d.action, d.severity) for d in first], [("reclaim", "crit"), ("notify", "crit")])
+            self.assertIn("almost full: 3.2 GB left", first[1].reason)
+            self.assertIn("Free up disk space", first[1].reason)
+            acts = lambda disk, dt: [d.action for d in eng.step(sample(disk=disk, ts=t0 + dt), [])   # noqa: E731
+                                     if d.action != "log"]      # the gaps between these samples read as sleep
+            self.assertEqual(acts(3.2, 600), [])
+            self.assertEqual(acts(3.1, 1900), ["reclaim"])
+            self.assertEqual(acts(3.1, 3700), ["reclaim", "notify"])
+            self.assertEqual(acts(9.0, 3800), [], "above the line the six-hour rhythm is back, counted from the "
+                                                  "last clearing")
+
+    def test_a_clearing_that_freed_nothing_stays_quiet(self):
+        import scratch
+        d = g.Decision("reclaim", None, "Only 3.2GB of disk is left. Swap lives there too.", "disk", "crit")
+        with mock.patch.object(scratch, "census", return_value=[]), mock.patch.object(g, "notify") as said, \
+                mock.patch.object(g, "log_event"):
+            g.apply_decisions([d], self.cfg)
+            said.assert_not_called()
+            g.apply_decisions([g.Decision("reclaim", None, "Only 12GB free on disk.", "disk", "warn")], self.cfg)
+            said.assert_called_once()
+
+    def test_an_auto_app_is_refreshed_smaller_because_quitting_returns_swap(self):
+        grp = {"key": "ChatGPT", "rss_mb": 1900}
+        base = dict(sample(level=1, disk=3.2), mem_total_mb=8192, swap_used_mb=6000)
+        st = {"last": 0.0, "snooze_until": 0.0}
+        self.assertEqual(g.refresh_due("auto", grp, base, self.cfg, st, 1e6), "")
+        self.assertIn("only 1.9GB", g.refresh_due("ask", grp, base, self.cfg, st, 1e6), "never a dialog about it")
+        self.assertIn("only 1.9GB", g.refresh_due("auto", grp, dict(base, disk_free_gb=9.0), self.cfg, st, 1e6))
+        self.assertIn("only 1.9GB", g.refresh_due("auto", grp, dict(base, swap_used_mb=200), self.cfg, st, 1e6),
+                      "no swap to give back")
+        self.assertIn("only 1.2GB", g.refresh_due("auto", dict(grp, rss_mb=1200), base, self.cfg, st, 1e6))
+        self.assertIn("refreshed", g.refresh_due("auto", grp, base, self.cfg, {"last": 1e6 - 600}, 1e6),
+                      "the cooldown still holds")
+
+    def test_the_shield_turns_red_and_names_swap(self):
+        snap = {"procs": [], "groups": [], "sample": dict(sample(disk=3.2), swap_used_mb=9500), "quiet": ""}
+        with mock.patch.object(g, "extension_stale", return_value=None):
+            issue = next(i for i in g.build_issues(self.cfg, snap, {}) if i["id"] == "disk-low")
+            self.assertEqual(issue["severity"], "crit")
+            self.assertIn("9.3 GB of it is swap", issue["detail"])
+            snap["sample"]["disk_free_gb"] = 9.0
+            self.assertEqual(next(i for i in g.build_issues(self.cfg, snap, {}) if i["id"] == "disk-low")["severity"], "warn")
+
+    def test_the_offer_comes_back_with_the_same_list_only_when_urgent(self):
+        spec = {"choices": {"items": [{"id": "file:/x/a.mov"}]}}
+        menu = {"free_space": {"volume": None}}
+        with mock.patch.object(g, "free_space_build", return_value=spec), mock.patch.object(g, "show_dialog") as shown, \
+                mock.patch.object(g, "log_event"):
+            self.assertTrue(g.free_space_auto(self.cfg, menu, now=1000.0))
+            self.assertFalse(g.free_space_auto(self.cfg, menu, now=90000.0), "the same list is a nag, not news")
+            self.assertTrue(g.free_space_auto(self.cfg, menu, now=90000.0, urgent=True))
+            self.assertEqual(shown.call_count, 2)
+
+
+class CloudMoveTests(unittest.TestCase):
+    """Free up disk space without a drive: clear what rebuilds, move the rest into a cloud folder."""
+
+    def setUp(self):
+        self.cfg = g.load_config(g.Path("/nonexistent"))
+        self.home = g.Path(tempfile.mkdtemp(dir=SANDBOX)).resolve()
+        self.cloud = self.home / "Library" / "CloudStorage" / "Dropbox"
+        self.cloud.mkdir(parents=True)
+        self.place = {"name": "Dropbox", "path": str(self.cloud)}
+
+    def test_a_watched_work_folder_is_never_offered_whole(self):
+        codex = self.home / "Documents" / "Codex"
+        codex.mkdir(parents=True)
+        (self.home / "Downloads").mkdir()
+        big = [(16600, "2026-12-28", str(codex)), (20000, "2026-12-28", str(self.home / "Documents")),
+               (500, "2026-09-21", str(self.home / "Downloads" / "survey"))]
+        cands = g.free_space_candidates(self.cfg, {"move": []}, big, home=self.home)
+        self.assertEqual([c["path"] for c in cands], [str(self.home / "Downloads" / "survey")],
+                         "16.6 GB of live projects, 'last changed today', was the first row on a real Mac")
+
+    def test_rebuildable_rows_are_cleared_not_moved(self):
+        rows = [{"name": "Xcode DerivedData", "mb": 1900, "app": "Xcode", "paths": ["/x/DerivedData"],
+                 "what": "build products and simulator caches; Xcode rebuilds them on the next build"}]
+        cands = g.free_space_candidates(self.cfg, {"move": []}, [], home=self.home, rebuild=rows)
+        self.assertEqual((cands[0]["id"], cands[0]["kind"], cands[0]["apps"]), ("clear:Xcode DerivedData", "clear", ["Xcode"]))
+        self.assertIn("to clear, not move (Xcode rebuilds them on the next build)", cands[0]["label"])
+        spec = g.free_space_dialog(cands, 7.7, 20, None)
+        self.assertEqual([b.get("action") for b in spec["buttons"]], [None, "free_space_reveal", "free_space_clear"],
+                         "nothing here can move, so no move button even with a drive or a cloud folder")
+        menu = {"free_space": {"cands": list(cands), "volume": None}}
+        self.assertIn("use \"Clear it\"", g.free_space_move(self.cfg, menu, cands[0]["id"])["text"])
+        import scratch
+        with mock.patch.object(scratch, "reclaim", return_value={"freed_mb": 1900, "skipped": []}) as rec, \
+                mock.patch.object(g, "log_event"), mock.patch.object(g, "sample_system", return_value={"disk_free_gb": 9.6}):
+            busy = g.free_space_clear(self.cfg, menu, cands[0]["id"], running={"Xcode"})
+            self.assertEqual((busy["ok"], rec.called), (False, False))
+            self.assertIn("Quit Xcode first", busy["text"])
+            done = g.free_space_clear(self.cfg, menu, cands[0]["id"], running=set())
+            self.assertTrue(done["ok"])
+            self.assertEqual(rec.call_args[1]["only"], "Xcode DerivedData")
+            self.assertEqual(menu["free_space"]["cands"], [], "a cleared row leaves the list")
+        mine = {"free_space": {"cands": [{"id": "file:/x/a.mov", "kind": "file", "name": "a.mov"}]}}
+        self.assertIn("does not delete it", g.free_space_clear(self.cfg, mine, "file:/x/a.mov")["text"])
+
+    def test_only_a_folder_macos_keeps_in_step_is_a_cloud_place(self):
+        import archive
+        legacy = self.home / "Dropbox"
+        legacy.mkdir()
+        with mock.patch.object(archive, "HOME", self.home):
+            self.assertIsNone(g.cloud_place(self.cfg, [{"name": "Dropbox", "path": str(legacy)}]),
+                              "an old-style Dropbox folder cannot be made online-only")
+            self.assertEqual(g.cloud_place(self.cfg, [self.place]), self.place)
+            self.assertIsNone(g.cloud_place(self.cfg, [{"name": "iCloud Drive", "path": str(self.cloud)}]),
+                              "only the services named in archive.cloud")
+            self.cfg["archive"]["cloud"] = []
+            self.assertIsNone(g.cloud_place(self.cfg, [self.place]))
+
+    def test_the_dialog_offers_the_cloud_and_says_when_the_space_comes_back(self):
+        cands = [{"id": "file:/x/a.mov", "kind": "file", "mb": 900, "label": "a", "path": "/x/a.mov"}]
+        spec = g.free_space_dialog(cands, 7.7, 20, None, self.place)
+        btn = next(b for b in spec["buttons"] if b.get("action") == "free_space_move")
+        self.assertEqual((btn["label"], btn["args"]), ("Move it to Dropbox", {"cloud": True}))
+        self.assertIn("comes back when the upload is done", spec["intro"])
+        self.assertIn("frees the space only once Dropbox has uploaded it", spec["footer"])
+        both = g.free_space_dialog(cands, 7.7, 20, {"name": "My Passport", "path": "/Volumes/My Passport"}, self.place)
+        self.assertEqual([b["label"] for b in both["buttons"] if b.get("action") == "free_space_move"],
+                         ["Move it to Dropbox", "Move it to My Passport"])
+
+    def test_a_file_moves_into_the_cloud_folder_checked_and_waits_for_the_upload(self):
+        import archive
+        src = self.home / "Downloads" / "talk.mov"
+        src.parent.mkdir()
+        src.write_bytes(os.urandom(300_000))
+        old = time.time() - 30 * 86400
+        os.utime(src, (old, old))
+        body = src.read_bytes()
+        menu = {"free_space": {"cands": [{"id": f"file:{src}", "kind": "file", "name": "talk.mov", "path": str(src),
+                                          "root": str(src.parent), "mb": 1, "label": "talk.mov"}],
+                               "volume": None, "cloud": self.place}}
+        with mock.patch.object(archive, "HOME", self.home), mock.patch.object(g, "HOME", self.home), \
+                mock.patch.object(g, "sample_system", return_value={"disk_free_gb": 7.7}), mock.patch.object(g, "notify"):
+            res = g.free_space_move(self.cfg, menu, f"file:{src}", to_cloud=True)
+            self.assertTrue(res["ok"], res["text"])
+            self.assertIn("comes back when Dropbox has finished uploading", res["text"])
+            self.assertFalse(src.exists(), "the copy was checked, so the original is gone")
+            rows = archive.read_manifest(g.archive_manifest())
+            tar = g.Path(rows[-1]["archive"])
+            self.assertTrue(str(tar).startswith(str(self.cloud / "Guardian Archive")) and tar.is_file())
+            self.assertEqual(g.archive_homes(self.cfg)["single"], [],
+                             "a cloud copy is not 'one drive that can fail': no second-copy nag")
+            # still uploading: macOS says no, nothing is claimed; then yes, and it is said once
+            with mock.patch.object(g, "log_event") as logged:
+                waiting = g.cloud_settle_tick(self.cfg, give_back=lambda p: (False, "The file couldn't be saved."))
+                self.assertEqual([(n, w) for n, _mb, w in waiting["waiting"]], [("talk.mov", "The file couldn't be saved.")])
+                freed = g.cloud_settle_tick(self.cfg, give_back=lambda p: (True, ""))
+                self.assertEqual([n for n, _mb in freed["freed"]], ["talk.mov"])
+                self.assertEqual([c[1].get("phase") for c in logged.call_args_list], ["online-only"])
+            back = archive.restore(rows[-1], manifest=g.archive_manifest(), keep_free_mb=0)
+            self.assertTrue(back["ok"], back["why"])
+            self.assertEqual(src.read_bytes(), body)
+
+    def test_a_move_that_would_fill_the_disk_is_refused_before_copying(self):
+        vol = g.cloud_volume(self.place, 7.7 * 1024)
+        self.assertEqual((vol["free_mb"], vol["cloud"], vol["base"]), (5836, True, str(self.cloud)))
+        big = self.home / "big.bin"
+        big.write_bytes(b"x")
+        old = time.time() - 86400
+        os.utime(big, (old, old))
+        with mock.patch.object(os, "lstat", wraps=os.lstat):
+            plan, why = g.free_space_item_plan({"path": str(big)}, dict(vol, free_mb=500))
+        self.assertIsNone(plan)
+        self.assertIn("needs 1 GB free to make the copy", why)
+
+    def test_uploads_in_progress_are_on_the_shield(self):
+        snap = {"procs": [], "groups": [], "sample": sample(), "quiet": ""}
+        menu = {"cloud": {"waiting": [("talk.mov", 4200, "x"), ("old", 1000, "x")], "freed": [], "online": 0}}
+        with mock.patch.object(g, "extension_stale", return_value=None):
+            issue = next(i for i in g.build_issues(self.cfg, snap, menu) if i["id"] == "cloud-uploading")
+        self.assertIn("2 moved items are still uploading (5.1 GB)", issue["title"])
+        self.assertNotIn("action", issue)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

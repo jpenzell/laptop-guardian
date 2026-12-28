@@ -436,5 +436,47 @@ class BlockedTests(unittest.TestCase):
         self.assertTrue(scratch.comparable(seen_all, dict(full, access="full")))
 
 
+class RebuildableTests(unittest.TestCase):
+    """Xcode's build products: measured as review, cleared only when the owner picks that row."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.home = self.tmp / "home"
+        mk(self.home / "Library/Developer/Xcode/DerivedData/App-abc/Build/big.o", 3072)
+        mk(self.home / "Library/Developer/Xcode/iOS DeviceSupport/iPhone17,1 27.2/Symbols/dyld", 2048)
+        mk(self.home / "Library/Developer/CoreSimulator/Devices/B91E/data/disk.img", 1024)
+        mk(self.home / ".codex/sessions/2026/a.jsonl", 2048)
+
+    def test_only_the_picked_row_goes_and_nothing_else_in_review(self):
+        rows = scratch.census(self.home)
+        by = {r["name"]: r for r in rows}
+        self.assertEqual((by["Xcode DerivedData"]["mb"], by["Xcode device support"]["mb"]), (3, 2))
+        self.assertEqual(by["Simulator devices"]["tier"], "report")
+        self.assertEqual({r["name"] for r in scratch.rebuildable(rows)}, {"Xcode DerivedData", "Xcode device support"})
+        self.assertEqual(scratch.rebuild_apps(), {"Xcode"})
+        self.assertEqual([r["name"] for r in scratch.rebuildable(scratch.census(self.home, only_app="Xcode"))],
+                         ["Xcode DerivedData", "Xcode device support"])
+        with self.assertRaises(ValueError):
+            scratch.reclaim("review", self.home, dry_run=False)
+        with self.assertRaises(ValueError):
+            scratch.reclaim("review", self.home, dry_run=False, only="Codex sessions")
+        held = scratch.reclaim("review", self.home, dry_run=False, running={"Xcode"}, only="Xcode DerivedData")
+        self.assertEqual(held["freed_mb"], 0)
+        self.assertEqual([s["name"] for s in held["skipped"]], ["Xcode DerivedData"])
+        r = scratch.reclaim("review", self.home, dry_run=False, only="Xcode DerivedData")
+        self.assertEqual(r["freed_mb"], 3)
+        self.assertFalse((self.home / "Library/Developer/Xcode/DerivedData/App-abc").exists())
+        self.assertTrue((self.home / "Library/Developer/Xcode/DerivedData").is_dir(), "the folder itself stays")
+        self.assertTrue((self.home / "Library/Developer/Xcode/iOS DeviceSupport/iPhone17,1 27.2/Symbols/dyld").exists())
+        self.assertTrue((self.home / ".codex/sessions/2026/a.jsonl").exists())
+        self.assertTrue((self.home / "Library/Developer/CoreSimulator/Devices/B91E/data/disk.img").exists())
+
+    def test_the_safe_tiers_still_never_touch_them(self):
+        for tier in ("safe", "safe-old"):
+            scratch.reclaim(tier, self.home, dry_run=False)
+        self.assertTrue((self.home / "Library/Developer/Xcode/DerivedData/App-abc/Build/big.o").exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

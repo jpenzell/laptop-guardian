@@ -140,9 +140,17 @@ LOCATIONS = [
      ["Library/Application Support/MobileSync/Backup"],
      "review", "iPhone/iPad backups; delete from Finder > device > Manage Backups", None, None),
     ("Xcode DerivedData",
-     ["Library/Developer/Xcode/DerivedData", "Library/Developer/Xcode/iOS DeviceSupport",
-      "Library/Developer/CoreSimulator/Caches"],
-     "review", "build products and simulator caches; rebuild on next build", None, None),
+     ["Library/Developer/Xcode/DerivedData", "Library/Developer/CoreSimulator/Caches"],
+     "review", "build products and simulator caches; Xcode rebuilds them on the next build", "clear", "Xcode"),
+    # its own row since 1.5.0 (it was counted under DerivedData): 6.5 GB on the first Mac that had it
+    ("Xcode device support",
+     ["Library/Developer/Xcode/iOS DeviceSupport", "Library/Developer/Xcode/watchOS DeviceSupport",
+      "Library/Developer/Xcode/tvOS DeviceSupport", "Library/Developer/Xcode/visionOS DeviceSupport"],
+     "review", "debug files Xcode copied from each iPhone or iPad you plugged in; copied again next time", "clear",
+     "Xcode"),
+    ("Simulator devices",
+     ["Library/Developer/CoreSimulator/Devices"],
+     "report", "the simulated iPhones' own disks; remove one in Xcode > Window > Devices and Simulators", None, None),
     ("Docker / OrbStack images",
      ["Library/Containers/com.docker.docker/Data/vms", ".orbstack/data", "OrbStack"],
      "review", "VM disk images; prune from the app", None, None),
@@ -620,16 +628,36 @@ def _reclaim_old_files(p: Path, days: int, dry_run: bool):
     return freed_kb, n
 
 
+# Review rows that are rebuilt by the app that owns them. Guardian never clears these on its own:
+# the owner picks one in "Free up disk space" and clicks, and the app must not be running.
+REBUILDABLE = {"Xcode DerivedData", "Xcode device support"}
+
+
+def rebuild_apps() -> set:
+    """The apps that own the rebuildable rows (census(only_app=...) then measures only those)."""
+    out = set()
+    for name, _globs, _tier, _what, _method, app in LOCATIONS:
+        if name in REBUILDABLE and app:
+            out |= {app} if isinstance(app, str) else set(app)
+    return out
+
+
+def rebuildable(rows: list) -> list:
+    return [r for r in rows if r["name"] in REBUILDABLE and r["tier"] == "review" and r.get("paths")]
+
+
 def reclaim(tier: str, home: Path = None, dry_run: bool = True, running: set = frozenset(),
-            rows: list = None) -> dict:
-    """Reclaim one tier ('safe' or 'safe-old'). Never touches review/report tiers."""
+            rows: list = None, only: str = None) -> dict:
+    """Reclaim one tier ('safe' or 'safe-old'). Never touches review/report tiers, except the one
+    rebuildable review row named in `only`, which is how an owner's click clears it."""
     home = (home or Path.home()).resolve()
-    if tier not in ("safe", "safe-old"):
+    picked = tier == "review" and only in REBUILDABLE
+    if tier not in ("safe", "safe-old") and not picked:
         raise ValueError("only the safe and safe-old tiers can be reclaimed by guardian")
     rows = census(home) if rows is None else rows     # an empty list means "nothing", not "everything"
     result = {"tier": tier, "dry_run": dry_run, "freed_mb": 0, "items": [], "skipped": []}
     for r in rows:
-        if r["tier"] != tier or not r["paths"]:
+        if r["tier"] != tier or not r["paths"] or (only is not None and r["name"] != only):
             continue
         who = blocked_by(r, running)
         if who:
@@ -689,8 +717,10 @@ def render(rows: list, snapshots: list = None, disk_free_gb=None, running: set =
             continue
         note = ""
         who = blocked_by(r, running)
-        if who:
+        if who and r["tier"] in ("safe", "safe-old"):
             note = f"  [{who} is running; skipped until it quits]"
+        elif r["name"] in REBUILDABLE:
+            note = "  [yours to clear: Free up disk space" + (f", once {who} is closed]" if who else "]")
         if r.get("unreadable"):
             note += "  [macOS would not let this program read it: the size is not known]"
         lines.append(f"{r['mb'] / 1024:7.2f}  {r['tier']:9} {r['name']:26} {r['what']}{note}")
