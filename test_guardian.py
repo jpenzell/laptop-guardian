@@ -1657,6 +1657,14 @@ class ArchiveTests(unittest.TestCase):
         self.assertTrue(g.os.access(picked, g.os.X_OK))
         self.assertIn(f"<string>{picked}</string>", g.plist_text(g.Path("/x/guardian.py"), self.cfg, picked))
 
+    def test_a_tool_shipped_inside_an_app_does_not_make_that_app_open(self):
+        tool = P(10, "/Applications/Xcode.app/Contents/Developer/usr/bin/git")
+        tool.app = "Xcode"
+        self.assertEqual(g.running_apps([tool]), set())
+        main = P(11, "/Applications/Xcode.app/Contents/MacOS/Xcode")
+        main.app = "Xcode"
+        self.assertEqual(g.running_apps([tool, main]), {"Xcode"})
+
     def test_a_reinstall_keeps_the_program_that_holds_the_folder_permissions(self):
         # 2026-12-28: a reinstall on a Mac whose developer folder pointed at Xcode started the
         # helper as Xcode's Python, a program allowed nothing: Documents, Downloads, Desktop and

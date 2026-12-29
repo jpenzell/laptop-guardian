@@ -5,6 +5,12 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## 1.5.1 (2026-12-29): "Quit Xcode first" with Xcode closed
+
+- **"Quit Xcode first" no longer appears with Xcode closed.** A command-line tool that ships
+  inside an app (the `git` under `Xcode.app/Contents/Developer`) counted as the app being open,
+  so one stuck `git` blocked "Clear it" for a day. Only the app itself counts now.
+
 ## 1.5.0 (2026-12-29): when the sum is the problem; clearing and moving without a drive
 
 From a week on an 8 GB Mac running Claude, ChatGPT, Chrome and Xcode at once: memory was tight
