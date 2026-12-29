@@ -1638,7 +1638,11 @@ def terminate(p: Proc, grace: int = 15) -> str:
 
 
 def running_apps(procs: list) -> set:
-    return {p.app for p in procs if p.app and p.cls != "foreign"}
+    """The apps that are open. A command-line tool that ships inside an app (the git, clang and
+    python under Xcode.app/Contents/Developer) runs from Terminal and from other apps with that
+    app closed, so it does not count: one stuck `git` kept "Quit Xcode first" up for a day."""
+    return {p.app for p in procs if p.app and p.cls != "foreign"
+            and ".app/Contents/Developer/" not in (p.comm or "")}
 
 
 class Background:

@@ -8,7 +8,7 @@ are still on record.
 ## 1.6.0 (unreleased): slow moments during AI work: mark them, ease them, check that it helped
 
 For an 8 GB Mac where an AI task, a browser and typing all want the same memory. Built on
-1.5.0. With relief off (the default) Guardian acts as before; only the measuring is new.
+1.5.1. With relief off (the default) Guardian acts as before; only the measuring is new.
 
 - **"It felt slow just now"** at the top of the shield's menu (and `guardian slow`). One click
   marks the moment and says what this Mac was doing in the minute before, from readings it
@@ -43,7 +43,13 @@ For an 8 GB Mac where an AI task, a browser and typing all want the same memory.
 
 Not yet run on a real Mac: the menu rows, the offer, and the trial itself.
 
-## 1.5.0 (unreleased): when the sum is the problem; clearing and moving without a drive
+## 1.5.1 (2026-12-29): "Quit Xcode first" with Xcode closed
+
+- **"Quit Xcode first" no longer appears with Xcode closed.** A command-line tool that ships
+  inside an app (the `git` under `Xcode.app/Contents/Developer`) counted as the app being open,
+  so one stuck `git` blocked "Clear it" for a day. Only the app itself counts now.
+
+## 1.5.0 (2026-12-29): when the sum is the problem; clearing and moving without a drive
 
 From a week on an 8 GB Mac running Claude, ChatGPT, Chrome and Xcode at once: memory was tight
 85% of the time, nothing was done for the last three and a half days because no single app was
