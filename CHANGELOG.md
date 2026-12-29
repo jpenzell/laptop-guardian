@@ -5,7 +5,7 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
-## 1.5.0 (unreleased): when the sum is the problem; clearing and moving without a drive
+## 1.5.0 (2026-12-29): when the sum is the problem; clearing and moving without a drive
 
 From a week on an 8 GB Mac running Claude, ChatGPT, Chrome and Xcode at once: memory was tight
 85% of the time, nothing was done for the last three and a half days because no single app was
