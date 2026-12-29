@@ -33,6 +33,10 @@ over its own limit, and the disk reached 3.2 GB free and then ran out.
   Xcode's Python, which macOS has allowed nothing, and Documents, Downloads, Desktop and the
   drive went unreadable without a word. The interpreter of the existing install is now kept
   while it still works.
+- **Extension 0.5.1: a worker whose alarms are gone puts them back.** On that Mac two copies
+  were loaded and switched on and neither had been heard from in nine days. The alarms were
+  only set on install and on browser start; if Chrome drops them without either event, nothing
+  wakes the extension again. Now every worker start restores a missing alarm.
 - **A watched work folder is no longer offered whole.** `~/Documents/Codex` (16.6 GB, changed
   that day) was the first row; only its unused sub-folders are rows now.
 - **`guardian status` counts agent sessions** and the helper programs each one started.

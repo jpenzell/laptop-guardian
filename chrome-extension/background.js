@@ -315,6 +315,19 @@ function ensureAlarms() {
 }
 chrome.runtime.onInstalled.addListener(() => { ensureAlarms(); updateBadge(); });
 chrome.runtime.onStartup.addListener(ensureAlarms);
+// Chrome can lose an extension's alarms (a crash, a restored session, a profile that was open
+// before Chrome restarted) without sending either event above. Then nothing ever wakes this
+// worker on a schedule again: the badge still counts tabs, so it looks alive, but no tab is put
+// to sleep and Guardian never hears from it. So every time the worker starts, for any reason,
+// put back whichever alarm is missing. One that exists is left alone, so its clock is not reset.
+async function restoreAlarms() {
+  try {
+    for (const [name, minutes] of [["sweep", 5], ["pulse", 1]]) {
+      if (!(await chrome.alarms.get(name))) chrome.alarms.create(name, { periodInMinutes: minutes });
+    }
+  } catch (e) {}
+}
+restoreAlarms();
 chrome.alarms.onAlarm.addListener(a => {
   if (a.name === "sweep") runSweep();
   else if (a.name === "pulse") pulse();
