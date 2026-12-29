@@ -1002,6 +1002,157 @@ test("manifest: MV3, files exist, and every chrome.* API the code calls is cover
   }
 });
 
+// ============================== relief: a few unused tabs sleep while it is slow during AI work ==
+// Guardian asks by number only; which tabs is decided here. The owner is at the keyboard, so
+// every doubt is a reason to leave a tab alone.
+const reliefStrip = () => {
+  at(BASE);
+  const front = tab("https://chatgpt.com/c/abc", 0, { active: true });
+  return { front, front2: tab("https://work.example/doc", 0, { active: true, windowId: 2 }),   // a second window
+           old: tab("https://news.example/a", 5 * HOUR), older: tab("https://shop.example/b", 9 * HOUR),
+           oldest: tab("https://wiki.example/c", 30 * HOUR), eleven: tab("https://blog.example/d", 11 * MIN),
+           recent: tab("https://docs.example/e", 6 * MIN),                 // step-aside would take it; relief waits for ten
+           draft: tab("https://forum.example/f", 4 * HOUR), sameSite: tab("https://work.example/other-page", 4 * HOUR),
+           claude: tab("https://claude.ai/chat/1", 4 * HOUR), teams: tab("https://teams.microsoft.com/v2/", 4 * HOUR),
+           gemini: tab("https://gemini.google.com/app", 4 * HOUR),
+           grouped: tab("https://a.example/agent", 4 * HOUR, { groupId: 7 }),
+           loading: tab("https://a.example/loading", 4 * HOUR, { status: "loading" }),
+           pinned: tab("https://a.example/pin", 4 * HOUR, { pinned: true }),
+           sound: tab("https://a.example/sound", 4 * HOUR, { audible: true }),
+           child: tab("https://ref.example/opened-from-front", 4 * HOUR, { openerTabId: front.id }),
+           unknown: tab("https://mystery.example/", null),                   // Chrome says nothing about when it was used
+           asleep: tab("https://z.example/", 4 * HOUR, { discarded: true }) };
+};
+const fates = (c, t) => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, fate(c, v)]));
+const allUntouched = t => Object.fromEntries(Object.keys(t).map(k => [k, k === "asleep" ? "asleep" : "untouched"]));
+// (`draft` holds typed text only in the cases that say so in session storage)
+
+test("relief: with Chrome in front, the longest-unused safe tabs sleep, up to the number asked; everything in doubt is left", async () => {
+  const t = reliefStrip();
+  const c = makeChrome({ tabs: Object.values(t), session: { dirtyTabs: { [t.draft.id]: { 0: true } } } });
+  c.state.guardian = { v: 2, lag: "slow", relief: { id: 1767000000, n: 3, idle: 10 } }; c.state.focused = true;
+  const out = await boot(c).pulse();
+  eq(fates(c, t), { ...allUntouched(t), oldest: "asleep", older: "asleep", old: "asleep" }, "fates");
+  eq([out.relief.slept, out.relief.looked, out.stats, out.link.relief], [3, 19, null, 3], "result; stepping aside did not also run");
+  const sk = out.relief.skipped;
+  eq([sk.active, sk["unsaved-form"], sk["same-site"], sk["never-touch"], sk.grouped, sk.loading, sk.pinned, sk.audible,
+      sk.related, sk["unknown-idle"], sk.recent, sk.asleep, sk.over],
+     [2, 1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1], "why each of the others was left (the eleven-minute tab only because three were asked)");
+  eq(c.ops.filter(o => o.op === "tabs.remove" || o.op === "bookmarks.create").length, 0, "nothing is closed or parked");
+  eq(c.state.asked.length, 2, "one question, one answer");
+  assert(/\/status\?v=9\.8\.7&why=/.test(c.state.asked[0]), "the question: " + c.state.asked[0]);
+  eq(c.state.asked[1], "http://127.0.0.1:47613/status?v=9.8.7&relief=1767000000&slept=3&looked=19", "the answer is three numbers");
+  eq(c.state.asked.filter(u => /example|chatgpt|claude|teams|https:/.test(u.split("?")[1])).length, 0, "no address or site name leaves Chrome");
+  eq(c.storage.local.data.daily[today()], { slept: 3, parked: 0, relief: 3 }, "counted for today");
+});
+
+test("relief: a request is carried out once, also across a worker restart, and never more than eight tabs", async () => {
+  at(BASE);
+  const many = Array.from({ length: 12 }, (_, i) => tab(`https://site${i}.example/`, (2 + i) * HOUR));
+  const c = makeChrome({ tabs: [front(), ...many] });
+  c.state.guardian = { v: 2, lag: "severe", relief: { id: 42, n: 500, idle: 10 } }; c.state.focused = true;
+  const out = await boot(c).pulse();
+  eq([out.relief.slept, many.filter(m => fate(c, m) === "asleep").length], [8, 8], "eight at most, whatever is asked");
+  eq(many.slice(0, 4).map(m => fate(c, m)), ["untouched", "untouched", "untouched", "untouched"], "the four used most recently stay");
+  c.restartWorker();
+  const again = await boot(c).pulse();
+  eq([again.relief, many.filter(m => fate(c, m) === "asleep").length], [undefined, 8], "the same request again does nothing");
+  c.state.guardian = { v: 2, lag: "severe", relief: { id: 43, n: 1, idle: 10 } };
+  eq((await boot(c).pulse()).relief.slept, 1, "a new request is a new reason");
+});
+
+for (const [why, guardian, sync] of [
+  ["the Mac is no longer slow", { v: 2, lag: "none", relief: { id: 7, n: 3, idle: 10 } }, {}],
+  ["Guardian is an older one that cannot have asked", { v: 1, lag: "slow", relief: { id: 7, n: 3, idle: 10 } }, {}],
+  ["the request has no proper number", { v: 2, lag: "slow", relief: { id: "7; rm -rf", n: 3 } }, {}],
+  ["there is no request", { v: 2, lag: "slow" }, {}],
+]) {
+  test(`relief: not when ${why}`, async () => {
+    const t = reliefStrip();
+    const c = makeChrome({ tabs: Object.values(t), sync });
+    c.state.guardian = guardian; c.state.focused = true;
+    const out = await boot(c).pulse();
+    eq([fates(c, t), out.relief], [allUntouched(t), undefined], "nothing sleeps");
+    eq(c.state.asked.filter(u => /relief=/.test(u)).length, 0, "and nothing is reported as done");
+  });
+}
+
+test("relief: switched off in the extension means off for Guardian too, and Guardian is told nothing was done", async () => {
+  for (const sync of [{ stepAside: false }, { enabled: false }]) {
+    const t = reliefStrip();
+    const c = makeChrome({ tabs: Object.values(t), sync });
+    c.state.guardian = { v: 2, lag: "slow", relief: { id: 9, n: 3, idle: 10 } }; c.state.focused = true;
+    const out = await boot(c).pulse();
+    eq([fates(c, t), out.relief.slept], [allUntouched(t), 0], JSON.stringify(sync));
+    assert(/&relief=9&slept=0&looked=0$/.test(c.state.asked[c.state.asked.length - 1]), "told: " + c.state.asked);
+  }
+});
+
+test("relief: each tab is looked at again the moment before it sleeps: one you just switched to, or typed in, stays", async () => {
+  for (const change of ["switched-to", "typed-in", "closed"]) {
+    const t = reliefStrip();
+    const c = makeChrome({ tabs: Object.values(t) });
+    c.state.guardian = { v: 2, lag: "slow", relief: { id: 11, n: 2, idle: 10 } }; c.state.focused = true;
+    const realGet = c.tabs.get;
+    c.tabs.get = async id => {                       // between the first look and the second, the owner acts
+      if (id === t.oldest.id) {
+        const live = c.state.tabs.find(x => x.id === id);
+        if (change === "switched-to") { c.state.tabs.find(x => x.id === t.front.id).active = false; live.active = true; }
+        if (change === "typed-in") c.storage.session.data.dirtyTabs = { [id]: { 0: true } };
+        if (change === "closed") c.state.tabs.splice(c.state.tabs.indexOf(live), 1);
+      }
+      return realGet(id);
+    };
+    const out = await boot(c).pulse();
+    eq([fate(c, t.oldest), fate(c, t.older)], [change === "closed" ? "closed" : "untouched", "asleep"], change);
+    eq([out.relief.slept, out.relief.skipped.changed || out.relief.skipped.error], [1, 1], change + ": counted as left");
+    if (change === "switched-to") eq(fate(c, t.front), "untouched", "and the tab you came from is not taken instead");
+  }
+});
+
+test("relief: a longer idle time may be asked for, never a shorter one; a tab with no known idle time never counts as idle", async () => {
+  for (const [idle, want] of [[240, { oldest: "asleep", older: "asleep", old: "asleep" }], [1, { oldest: "asleep", older: "asleep", old: "asleep", eleven: "asleep" }]]) {
+    const t = reliefStrip();
+    const c = makeChrome({ tabs: Object.values(t), session: { dirtyTabs: { [t.draft.id]: { 0: true } } } });
+    c.state.guardian = { v: 2, lag: "slow", relief: { id: 13, n: 8, idle } }; c.state.focused = true;
+    await boot(c).pulse();
+    eq(fates(c, t), { ...allUntouched(t), ...want }, "asked for " + idle + " minutes");
+    eq([fate(c, t.recent), fate(c, t.unknown)], ["untouched", "untouched"], "six minutes is not ten; unknown is not idle");
+  }
+});
+
+test("the tab in front is an AI conversation: said as yes or no, and only to a Guardian that understands the word", async () => {
+  at(BASE);
+  const ai = tab("https://chatgpt.com/c/secret-thread", 0, { active: true }), other = tab("https://a.example/x", 3 * HOUR);
+  const c = makeChrome({ tabs: [ai, other] });
+  c.state.guardian = { v: 1, lag: "none" }; c.state.focused = true;
+  await boot(c).pulse(); await boot(c).pulse();
+  eq(c.state.asked.filter(u => /ai=/.test(u)).length, 0, "an older Guardian is never sent the word (it would drop the whole question)");
+  c.state.guardian = { v: 2, lag: "none" };
+  await boot(c).pulse();
+  eq(c.state.asked.filter(u => /ai=/.test(u)).length, 0, "not before it has said it speaks version 2");
+  c.restartWorker();
+  await boot(c).pulse();
+  assert(/\/status\?v=9\.8\.7&ai=1&why=/.test(c.state.asked[c.state.asked.length - 1]), "yes: " + c.state.asked[c.state.asked.length - 1]);
+  c.state.tabs.find(x => x.id === ai.id).url = "https://news.example/story";
+  await boot(c).pulse();
+  assert(/&ai=0&/.test(c.state.asked[c.state.asked.length - 1]), "no");
+  eq(c.state.asked.filter(u => /chatgpt|secret|news|example/.test(u.split("?")[1])).length, 0, "which site, which thread: never");
+  c.state.guardian = { v: 1, lag: "none" };          // Guardian was rolled back to an older version
+  await boot(c).pulse(); await boot(c).pulse();
+  assert(!/ai=/.test(c.state.asked[c.state.asked.length - 1]), "and the word stops");
+});
+
+test("step aside: Guardian measured that it did not help and asks for a rest: Chrome does not step aside", async () => {
+  const t = strip();
+  const c = makeChrome({ tabs: Object.values(t) });
+  c.state.guardian = { v: 2, lag: "severe", hold_aside: true }; c.state.focused = false;
+  const out = await boot(c).pulse();
+  eq([fate(c, t.idle), fate(c, t.ancient), out.stats], ["untouched", "untouched", null], "held");
+  c.state.guardian = { v: 2, lag: "severe" };
+  eq((await boot(c).pulse()).stats.slept, 2, "and steps aside again once the rest is over");
+});
+
 // ---- run -------------------------------------------------------------------------------------
 let failed = 0;
 print(`Guardian extension logic tests (extension at: ${DIR})`);

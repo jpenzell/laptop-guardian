@@ -164,13 +164,36 @@ const d0 = new Date(), p2 = n => String(n).padStart(2, "0");   // local day, as 
 const today = `${d0.getFullYear()}-${p2(d0.getMonth() + 1)}-${p2(d0.getDate())}`;
 check(s2.daily && s2.daily[today] && s2.daily[today].parked === 3, "daily counters should record the parks");
 
+// Relief (what Guardian asks for when it is slow during AI work): only tabs that are provably
+// safe sleep. Idle tabs on another site do; a draft on yet another site, the tab in front, and
+// every tab on the same site as the tab in front (drafts or not) stay awake.
+const B = `http://b.localhost:${port}`, C = `http://c.localhost:${port}`;     // Chrome sends *.localhost to this machine
+const r1 = await evalInWorker(async ({ A, B, C, now }) => {
+  const plain = [await chrome.tabs.create({ url: `${B}/r1`, active: false }), await chrome.tabs.create({ url: `${B}/r2`, active: false })];
+  const draft = await chrome.tabs.create({ url: `${C}/form`, active: false });
+  const near = await chrome.tabs.create({ url: `${A}/same-site-as-the-tab-in-front`, active: false });
+  await new Promise(r => setTimeout(r, 5000));
+  const front = (await chrome.tabs.query({ active: true }))[0];
+  const stats = await self.runRelief({ id: 1, n: 8, idle: 10 }, { now, neverTouch: ["never.example"] });
+  const get = async t => (await chrome.tabs.get(t.id)).discarded;
+  return { stats, plain: [await get(plain[0]), await get(plain[1])], draft: await get(draft), near: await get(near),
+           front: { url: front.url, discarded: (await chrome.tabs.get(front.id)).discarded } };
+}, { A, B, C, now: future });
+check(r1.plain[0] === true && r1.plain[1] === true, `relief: the two unused tabs on another site should sleep, got ${JSON.stringify(r1)}`);
+check(r1.draft === false, "relief: a tab holding typed text must stay awake");
+check(r1.near === false && r1.stats.skipped["same-site"] >= 1, `relief: a tab on the same site as the tab in front must stay awake, got ${JSON.stringify(r1.stats.skipped)}`);
+check(r1.front.discarded === false, "relief: the tab in front must stay awake");
+check(r1.stats.skipped["unsaved-form"] >= 1, `relief: the draft should be counted as unsaved-form, got ${JSON.stringify(r1.stats.skipped)}`);
+const r2 = await evalInWorker(async ({ now }) => self.runRelief({ id: 2, n: 8, idle: 10 }, { now: Date.now(), neverTouch: ["never.example"] }), {});
+check(r2.slept === 0, "relief: tabs used in the last ten minutes are never taken");
+
 // Sweep 3: nothing is idle (now = real now): nothing happens.
 const s3 = await evalInWorker(async (overrides) => self.runSweep({ now: Date.now(), ...overrides }), overrides);
 check(s3.parked === 0 && s3.slept === 0, "a fresh sweep must not touch recently used tabs");
 
-console.log(JSON.stringify({ chrome: chromePath, sweep1: s1.stats, sweep2: s2.stats, sweep3: s3 }, null, 1));
+console.log(JSON.stringify({ chrome: chromePath, sweep1: s1.stats, sweep2: s2.stats, relief: r1.stats, sweep3: s3 }, null, 1));
 ws.close();
 cleanup();
 if (fails.length) { console.error("FAIL\n - " + fails.join("\n - ")); process.exit(1); }
-console.log("OK: parks idle tabs when parking is on, sleeps idle tabs, leaves active, never-touch and draft tabs alone (drafts in iframes and beside a sent form included)");
+console.log("OK: parks idle tabs when parking is on, sleeps idle tabs, leaves active, never-touch and draft tabs alone (drafts in iframes and beside a sent form included); relief sleeps only unused tabs on other sites and leaves drafts, the tab in front and its site alone");
 process.exit(0);

@@ -39,6 +39,7 @@ every change since, is in [CHANGELOG.md](CHANGELOG.md).
 | `menubar/` | the shield in the menu bar: what is going on, one-click fixes, a few settings | built and run on a real Mac (macOS 27, Apple silicon); the click path is covered by the guardian tests. It is built for the Mac it is built on, back to macOS 10.15; also built and run on macOS 12.7.6 on an Intel Mac with Swift 5.7 (2026-11-23); macOS 10.15 and 11 are checked against their rules from a newer Mac only |
 | `scratch.py` | the disk side: census of app data folders in tiers, safe reclaim, swap-ceiling check | 17 tests |
 | `archive.py` | old work folders move to an external drive: copy, read the copy back, compare, then remove | 20 tests, plus a real move of 5 GB to a USB drive |
+| `slowdown.py` | slow moments during AI work: the mark, the trigger, the ten-minute follow-up, the hold-back, and the trial's arithmetic | 32 tests on made-up readings; the wiring is in the guardian tests |
 | `guardian_mcp.py` | Guardian as an MCP tool server for Claude Desktop, Claude Code and Codex | driven over stdio by `test_mcp.py` |
 | `chrome-extension/` | tabs you are done with go to sleep; if you turn it on, tabs untouched for days get parked as bookmarks | 64 logic checks that run on any Mac, plus 1 end-to-end run in real Chromium |
 
@@ -72,7 +73,7 @@ to only be told about problems. Or by hand:
 ```bash
 git clone https://github.com/jpenzell/laptop-guardian.git ~/laptop-guardian
 cd ~/laptop-guardian
-python3 test_guardian.py && python3 test_scratch.py && python3 test_archive.py && python3 test_mcp.py   # should say OK four times
+python3 test_guardian.py && python3 test_scratch.py && python3 test_archive.py && python3 test_slowdown.py && python3 test_mcp.py   # should say OK five times
 python3 guardian.py menu install       # the shield in the menu bar (builds a small app; needs Apple's Command Line Tools)
 python3 guardian.py scratch       # what is filling the disk
 python3 guardian.py status        # what it sees right now
@@ -333,6 +334,24 @@ five tabs still working, held more.
   still loading. After stepping aside it tells the helper how many tabs it slept, so the
   diary shows it (`"kind": "chrome", "stepped_aside": N`). If the helper is not running the
   extension behaves exactly as before. It can be switched off on the extension's settings page, or with `chrome.step_aside` in the config.
+
+## Slow moments during AI work
+
+When the Mac stalls while you are in ChatGPT, Claude or Codex, click the shield and **It felt
+slow just now**. Guardian marks the moment and says what this Mac was doing in the minute
+before: struggling (and with what), calm, or not measured. A calm Mac cannot say why an AI
+reply was slow; that can be the network or the service.
+
+**Relief** is off unless you turn it on (This Mac's Guardian → "Ease the Mac around my AI
+work", or `relief.enabled`). With it on, heavy disk scans wait for a quiet moment, and when it
+is slow during AI work Guardian may offer to put up to five unused Chrome tabs to sleep. The
+extension decides which, under stricter rules than anywhere else: never the tab in front, a
+draft, a call, an AI conversation, or a tab it knows nothing about. Every action Guardian
+takes is followed for ten minutes, the menu asks whether it helped, and what does not help is
+held back.
+
+`guardian trial start` compares eight days with and without relief on the same Mac; see
+[docs/TRIAL.md](docs/TRIAL.md) for what is measured and how the verdict is reached.
 
 ## Getting ahead of a bad spell
 
@@ -765,6 +784,8 @@ guardian.py trim [--yes]           close an AI app's idle helper programs (dry r
 guardian.py threads                agent threads in use and the size of their histories
 guardian.py menu install|uninstall|status   the shield in the menu bar
 guardian.py autopilot on|off|status   always running and optimizing: act mode + daily hygiene + bounded self-tuning
+guardian.py slow                   mark "it felt slow just now": what this Mac was doing in the minute before
+guardian.py trial start|stop|status|report [--days N]   compare days with and without relief around AI work
 guardian.py pause | resume
 guardian.py config [--set key=value ...] [--undo]
 ```

@@ -49,7 +49,7 @@ fi
 if [ -n "${GUARDIAN_BUNDLE:-}" ]; then
   H="$APP/Contents/Resources/helper"
   mkdir -p "$H/chrome-extension"
-  cp ../guardian.py ../scratch.py ../archive.py ../guardian_mcp.py ../LICENSE "$H/"
+  cp ../guardian.py ../scratch.py ../archive.py ../slowdown.py ../guardian_mcp.py ../LICENSE "$H/"
   cp ../chrome-extension/manifest.json ../chrome-extension/*.js ../chrome-extension/*.html "$H/chrome-extension/"
   cp -R ../chrome-extension/icons "$H/chrome-extension/icons"
   rm -f "$H/chrome-extension"/test_*

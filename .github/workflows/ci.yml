@@ -26,6 +26,7 @@ jobs:
           /usr/bin/python3 test_guardian.py
           /usr/bin/python3 test_scratch.py
           /usr/bin/python3 test_archive.py
+          /usr/bin/python3 test_slowdown.py
           /usr/bin/python3 test_mcp.py
       - name: Extension logic tests (jsc)
         run: /System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc chrome-extension/test_logic_jsc.js
@@ -77,6 +78,12 @@ jobs:
           for i in $(seq 1 30); do [ -f "$HOME/Library/Logs/guardian/state.json" ] && break; sleep 3; done
           /usr/bin/python3 -c "import json,os; s=json.load(open(os.path.expanduser('~/Library/Logs/guardian/state.json'))); print(s['version'], s['headline'], s['code']); assert 'Application Support/Guardian/code' in s['code']; assert [e['id'] for e in s['menu_extra']][:1] == ['update_check']"
           "$APP/Contents/MacOS/Guardian" --menu | head -40
+          # the mark sits at the top of the menu, and a click is answered from the helper's own readings
+          "$APP/Contents/MacOS/Guardian" --menu | grep -c "It felt slow just now"
+          /usr/bin/python3 "$CODE/guardian.py" slow | tee /tmp/slow.txt
+          grep -c "Marked" /tmp/slow.txt
+          grep -c '"kind": "mark"' "$HOME/Library/Logs/guardian/events.jsonl"
+          /usr/bin/python3 "$CODE/guardian.py" trial status
           /usr/bin/python3 "$CODE/guardian.py" doctor || true
           /usr/bin/python3 "$CODE/guardian.py" update --check
           tail -5 "$HOME/Library/Logs/guardian/events.jsonl"

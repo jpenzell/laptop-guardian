@@ -5,6 +5,42 @@ repository and moved here as one commit on 2026-11-23. The history below is reco
 from that branch's commit messages, so the fixes the README used to point at "in the git log"
 are still on record.
 
+## 1.6.0 (unreleased): slow moments during AI work: mark them, ease them, check that it helped
+
+For an 8 GB Mac where an AI task, a browser and typing all want the same memory. Built on
+1.5.0. With relief off (the default) Guardian acts as before; only the measuring is new.
+
+- **"It felt slow just now"** at the top of the shield's menu (and `guardian slow`). One click
+  marks the moment and says what this Mac was doing in the minute before, from readings it
+  already had plus one fresh look: it was this Mac (memory being read back from disk or
+  unsqueezed, macOS at critical, the processor held back for heat, a queue), this Mac was
+  calm (so a slow reply was not this Mac's memory), or there are no readings to say. Not
+  measured is never written down as calm.
+- **Relief around AI work, off unless you turn it on** (`relief`; This Mac's Guardian → "Ease
+  the Mac around my AI work"). Heavy disk scans (the disk census, the daily tidy-up, the
+  work-folder scan, the "Free up disk space" measurement) wait for a quiet moment, at most 12
+  hours and never when the disk is nearly full. When two readings in a row are slow during AI
+  work, Guardian may offer one thing: up to five Chrome tabs unused for ten minutes go to
+  sleep. Yes or no on the shield, or without asking if you choose that (act mode only).
+- **Extension 0.5.2 decides which tabs, and looks twice.** Never the tab in front, a draft, a
+  call, an AI conversation, a tab in a group or still loading, a tab on the same site as the
+  tab in front, or one whose idle time is unknown; each tab is checked again the moment before
+  it sleeps; eight tabs at most whatever is asked; nothing once the Mac has eased. It tells
+  Guardian whether the tab in front is an AI conversation as yes or no, never which.
+- **Did it help?** Every refresh, trim, quit, simulator shutdown, step-aside and relief is
+  followed: how slow it was before, about two minutes after, and whether that lasted to ten
+  minutes. The menu asks "Did … help?" (better, same, worse) when it had been slow. With
+  relief on, two actions in a row with no lasting gain are held back for six hours, three or
+  one "worse" for a day. Memory and disk given back are written down as supporting numbers.
+- **A trial that can be read afterwards** (`guardian trial start | stop | status | report`, and
+  in the menu). Eight days, relief off and on by the calendar in alternating order, the same
+  trigger counted both ways, raw counts and hours next to the paired differences, and a verdict
+  only after three comparable pairs. The measures are fixed in `docs/TRIAL.md`.
+- **Two columns in `samples.tsv`**: who was at the Mac (`ai`, `on`, `away`, `?`) and the trial's
+  condition. Guardian's own processor time is written to the diary hourly.
+
+Not yet run on a real Mac: the menu rows, the offer, and the trial itself.
+
 ## 1.5.0 (unreleased): when the sum is the problem; clearing and moving without a drive
 
 From a week on an 8 GB Mac running Claude, ChatGPT, Chrome and Xcode at once: memory was tight

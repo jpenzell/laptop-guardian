@@ -33,6 +33,14 @@ struct Action {
     let warning: String
 }
 
+/// One row at the top of the menu, listed by the helper ("It felt slow just now", an offer, a
+/// question). With children it is a small submenu and its own click does nothing.
+struct Quick {
+    let action: Action
+    let symbol: String
+    let children: [Action]
+}
+
 struct Issue {
     let id: String
     let severity: String
@@ -93,6 +101,7 @@ struct GState {
     var version = ""
     var installShort = ""           // the first characters of this Mac's random id, as the beta dashboard lists it
     var extra: [Action] = []        // entries the helper lists for "This Mac's Guardian"; busy = ticked, warning = asked first
+    var quick: [Quick] = []         // rows the helper lists for the top of the menu
 
     var age: Double { Date().timeIntervalSince1970 - ts }
     var helperDown: Bool { age > 150 }
@@ -173,6 +182,17 @@ func loadState(_ url: URL) -> GState? {
         guard let id = a["id"] as? String else { continue }
         s.extra.append(Action(id: id, label: a["label"] as? String ?? id, args: a["args"] as? [String: Any] ?? [:],
                               busy: (a["checked"] as? Bool) ?? false, warning: a["confirm"] as? String ?? ""))
+    }
+    for q in d["quick"] as? [[String: Any]] ?? [] {
+        guard let id = q["id"] as? String, let label = q["label"] as? String else { continue }
+        var kids: [Action] = []
+        for c in q["children"] as? [[String: Any]] ?? [] {
+            guard let cid = c["id"] as? String, let clabel = c["label"] as? String else { continue }
+            kids.append(Action(id: cid, label: clabel, args: c["args"] as? [String: Any] ?? [:], busy: false, warning: ""))
+        }
+        s.quick.append(Quick(action: Action(id: id, label: label, args: q["args"] as? [String: Any] ?? [:], busy: false,
+                                            warning: q["confirm"] as? String ?? ""),
+                             symbol: q["symbol"] as? String ?? "", children: kids))
     }
     if let st = d["settings"] as? [String: Any] {
         s.notify = (st["notify"] as? Bool) ?? true
@@ -1226,6 +1246,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(line)
         } else if !sentNote.isEmpty, now - sentAt < 45 {
             menu.addItem(infoItem(sentNote))
+        }
+
+        // ---- one click for "that was slow", and whatever the helper is asking right now
+        if !s.helperDown {
+            for q in s.quick {
+                let row: ClosureItem
+                if q.children.isEmpty {
+                    if isWorking(q.action.id, s) { menu.addItem(workingRow(q.action.label)); continue }
+                    row = ClosureItem(q.action.label) { [weak self] in
+                        guard let me = self else { return }
+                        if q.action.warning.isEmpty || me.confirm(q.action.label, q.action.warning, button: "OK") {
+                            me.send(q.action.id, q.action.args, note: "Noted. Looking at the last minute...")
+                        }
+                    }
+                } else {
+                    row = ClosureItem(q.action.label)
+                    row.isEnabled = true
+                    let sub = NSMenu()
+                    sub.autoenablesItems = false
+                    for c in q.children {
+                        sub.addItem(ClosureItem(c.label) { [weak self] in
+                            guard let me = self else { return }
+                            me.send(c.id, c.args, note: "Noted.")
+                        })
+                    }
+                    row.submenu = sub
+                }
+                if !q.symbol.isEmpty { row.image = symbol(q.symbol, .secondaryLabelColor) }
+                menu.addItem(row)
+            }
         }
 
         // ---- a newer version is published (the helper only looks; nothing is pulled until this click)

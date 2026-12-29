@@ -31,6 +31,7 @@ jobs:
           /usr/bin/python3 test_guardian.py
           /usr/bin/python3 test_scratch.py
           /usr/bin/python3 test_archive.py
+          /usr/bin/python3 test_slowdown.py
           /usr/bin/python3 test_mcp.py
       - name: Signing certificate
         id: cert

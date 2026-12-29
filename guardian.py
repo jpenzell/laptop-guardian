@@ -45,7 +45,9 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "1.5.0"
+import slowdown
+
+VERSION = "1.6.0"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -70,7 +72,7 @@ APP_SUPPORT = HOME / "Library" / "Application Support" / "Guardian"
 CODE_DIR = APP_SUPPORT / "code"
 GITHUB_REPO = "jpenzell/laptop-guardian"
 BETA_SERVER = "https://guardian-beta.lucky-river-e241.workers.dev"
-HELPER_FILES = ("guardian.py", "scratch.py", "archive.py", "guardian_mcp.py", "LICENSE")
+HELPER_FILES = ("guardian.py", "scratch.py", "archive.py", "slowdown.py", "guardian_mcp.py", "LICENSE")
 
 
 def own_name() -> str:
@@ -285,6 +287,21 @@ DEFAULT_CONFIG = {
     # A read-only status page on this Mac only (127.0.0.1) that the Chrome extension asks once
     # a minute, so it can put background tabs to sleep while the Mac is struggling.
     "chrome": {"step_aside": True, "port": 47613},
+    # Relief around AI work (see "Slowdowns during AI work" below). Off unless the owner turns it
+    # on; the measuring behind it is always on. consent: "ask" (a yes/no on the shield for each
+    # offer) or "auto" (act mode: done by itself, said afterwards). One small group of tabs per
+    # trigger, never more than tabs_max, each idle at least tab_idle_minutes. A trigger is
+    # trigger_samples slow readings in a row during AI work, at most one per cooldown, and is
+    # counted the same whether relief is on or off.
+    "relief": {"enabled": False, "consent": "ask", "tabs_max": 5, "tab_idle_minutes": 10,
+               "trigger_samples": 2, "trigger_cooldown_minutes": 15, "offer_minutes": 10,
+               "decline_snooze_minutes": 60, "agent_busy_minutes": 5, "away_minutes": 5,
+               # heavy disk scans wait for a quiet moment, at most this long, never when the disk is nearly full
+               "defer_scans": True, "defer_max_hours": 12,
+               "call_apps": ["zoom.us", "Microsoft Teams", "FaceTime", "Webex", "Discord"]},
+    # The trial: from `start` (a date) for `days` days the calendar turns relief off and on
+    # (off, on, on, off, ...), so the same Mac and the same work can be compared. "" = no trial.
+    "trial": {"start": "", "days": 8, "stopped": ""},
     "autopilot": False,
     "hygiene": {"hour": 4, "safe_tier_when_reclaimable_gb": 5, "safe_tier_when_disk_below_x_ram": 2},
     "protect": [
@@ -1506,6 +1523,7 @@ def notify_sweep(max_age: float = 20.0) -> int:
 # written ahead of the next event once writing works again. Never more than this many.
 UNWRITTEN = []
 UNWRITTEN_MAX = 200
+EVENT_TAPS = []          # called with every diary line as it is written (the follow-ups listen)
 
 
 def log_event(kind: str, **fields):
@@ -1529,11 +1547,16 @@ def log_event(kind: str, **fields):
             sys.stderr.write(f"guardian: could not write the diary ({e.strerror or e}): {line}")
         except Exception:
             pass
+    for tap in list(EVENT_TAPS):
+        try:
+            tap(rec)
+        except Exception:
+            pass
     return rec
 
 
 SAMPLES_HEADER = ("ts\tlevel\tfree_pct\tswap_used_mb\tcompressed_mb\tload1\tdisk_free_gb\ttop"
-                  "\tswapin_mb_s\tdecompress_mb_s\tbusiest")
+                  "\tswapin_mb_s\tdecompress_mb_s\tbusiest\tuse\tcond")
 _header_checked = set()
 
 
@@ -1573,7 +1596,8 @@ def log_sample(sample: dict, groups: list):
             sample["pressure_level"], sample.get("free_pct"), sample.get("swap_used_mb"),
             sample.get("compressed_mb"), sample.get("load1"), sample.get("disk_free_gb"), top,
             sample.get("swapin_mb_s", ""), sample.get("decompress_mb_s", ""),
-            ";".join(f"{b['key']}={b['share']}" for b in sample.get("blame") or [])]) + "\n")
+            ";".join(f"{b['key']}={b['share']}" for b in sample.get("blame") or []),
+            sample.get("use", ""), sample.get("cond", "")]) + "\n")
 
 
 def still_same_process(p: Proc) -> bool:
@@ -1649,7 +1673,7 @@ def error_where(e: BaseException) -> str:
     Mac three jobs failed for days with a bare "Input/output error" and nothing said where."""
     import traceback
     mine = [f for f in traceback.extract_tb(e.__traceback__)
-            if Path(f.filename).name in ("guardian.py", "scratch.py", "archive.py")]
+            if Path(f.filename).name in ("guardian.py", "scratch.py", "archive.py", "slowdown.py")]
     f = mine[-1] if mine else None
     return f"{Path(f.filename).name}:{f.lineno} {f.name}" if f else ""
 
@@ -2434,7 +2458,7 @@ REFRESH_WHY = {}
 
 
 def refresh_tick(cfg: dict, snap: dict, state: dict, background, now: float, ops=None, dry_run: bool = False,
-                 last_slow: float = 0.0):
+                 last_slow: float = 0.0, held=None):
     """Called once per sample. Cheap checks first; the dialog and the refresh run on the worker.
     Returns the app a job was started for, or None."""
     rcfg = cfg.get("refresh") or {}
@@ -2447,6 +2471,9 @@ def refresh_tick(cfg: dict, snap: dict, state: dict, background, now: float, ops
                 return app
             continue
         if cfg["mode"] == "observe" or now < st["next_check"]:
+            continue
+        if held and held(app):                 # only what Guardian starts itself; a click still works
+            REFRESH_WHY[app] = "held back: you said the last refresh did not help"
             continue
         grp = next((g for g in snap["groups"] if g["key"] == app), None)
         ops = ops or MacAppOps()
@@ -3643,7 +3670,8 @@ def archive_state_from_events(days: float = 14) -> dict:
     return st
 
 
-def archive_tick(cfg: dict, snap: dict, st: dict, background, now: float, ops=None, dry_run: bool = False):
+def archive_tick(cfg: dict, snap: dict, st: dict, background, now: float, ops=None, dry_run: bool = False,
+                 hold=None):
     """Called once per sample. Offers only when the disk is tight, an external drive is
     connected, enough would move to matter, and you are at the keyboard to answer.
     Returns 'scan' or 'ask' when it started a job, else None."""
@@ -3669,6 +3697,9 @@ def archive_tick(cfg: dict, snap: dict, st: dict, background, now: float, ops=No
     scan = st.get("scan")
     if scan is None or now - scan["ts"] > acfg["scan_hours"] * 3600 or \
             (scan["plan"]["volume"] and scan["plan"]["volume"]["name"] not in names):
+        if hold and hold():                      # a census of the work folders can wait for a quiet moment
+            return None
+
         def scan_job():
             plan = ops.plan(cfg)
             st["scan"] = {"ts": time.time(), "plan": plan}
@@ -3945,7 +3976,8 @@ def auto_trim(cfg: dict, menu: dict, procs: list, now: float, why: str, quiet: s
     did, in the menu and in a notification, so a tool that later fails has an explanation."""
     tcfg = cfg.get("trim") or {}
     if not tcfg.get("auto") or cfg["mode"] != "act" or \
-            now - menu.get("last_auto_trim", 0.0) < tcfg["auto_cooldown_minutes"] * 60:
+            now - menu.get("last_auto_trim", 0.0) < tcfg["auto_cooldown_minutes"] * 60 or \
+            slow_backoff(menu.get("slow"), "trim", now, cfg=cfg) > now:   # it did not help the last times
         return []
     done = []
     in_use = dirs_in_use(menu.get("threads"), cfg)
@@ -4412,8 +4444,16 @@ def parse_link_query(query: str) -> dict:
     """What the extension tacked onto its question: its version, and now and then two small
     counts. Anything that is not exactly a short version or a short number is dropped."""
     out, parts = {}, dict(kv.split("=", 1) for kv in query.split("&") if "=" in kv)
-    if set(parts) - {"v", "aside", "looked", "why"}:
+    if set(parts) - {"v", "aside", "looked", "why", "ai", "relief", "slept"}:
         return out
+    # "ai": is the tab in front an AI conversation (yes or no, never which). "relief": the request
+    # the extension just carried out, and how many tabs it put to sleep.
+    if re.fullmatch(r"[01]", parts.get("ai", "")):
+        out["ai"] = parts["ai"] == "1"
+    if re.fullmatch(r"\d{1,12}", parts.get("relief", "")) and re.fullmatch(r"\d{1,3}", parts.get("slept", "")):
+        out["relief"], out["slept"] = int(parts["relief"]), int(parts["slept"])
+        if re.fullmatch(r"\d{1,4}", parts.get("looked", "")):
+            out["looked"] = int(parts["looked"])
     # "why": what stepping aside would find, as counts by reason ("active.1_grouped.4_tabs.13")
     if re.fullmatch(r"[a-z-]{1,14}\.\d{1,4}(_[a-z-]{1,14}\.\d{1,4}){0,15}", parts.get("why", "")):
         out["why"] = {k: int(n) for k, n in (kv.rsplit(".", 1) for kv in parts["why"].split("_"))}
@@ -4533,10 +4573,22 @@ def start_status_server(port: int):
                 LINK["aside_total"] = LINK.get("aside_total", 0) + said["aside"]
                 log_event("chrome", stepped_aside=said["aside"], tabs_looked_at=said["looked"], ext=said.get("v"),
                           **({"why": said["why"]} if "why" in said else {}))
+            if "ai" in said:
+                LINK["ai_tab"], LINK["ai_tab_ts"] = said["ai"], time.time()
+            want = LINK.get("relief")
+            if "relief" in said and want and want["id"] == said["relief"] and not LINK.get("relief_done"):
+                LINK["relief_done"] = {"id": said["relief"], "slept": said["slept"], "looked": said.get("looked")}
+                log_event("relief", phase="done", id=said["relief"], slept=said["slept"], looked=said.get("looked"),
+                          ext=said.get("v"), **({"cond": LINK["cond"]} if LINK.get("cond") else {}))
             # "ext": the version of the extension folder on this Mac, so a running copy that is
             # older can reload itself instead of waiting for someone to click an arrow.
-            body = json.dumps({"v": 1, "lag": LINK["lag"], "ts": LINK["ts"],
-                               "ext": bundled_extension_version()}).encode()
+            reply = {"v": 2, "lag": LINK["lag"], "ts": LINK["ts"], "ext": bundled_extension_version()}
+            # One request at a time, only while it is still slow, and only until it is answered.
+            if want and time.time() < want["until"] and LINK["lag"] != "none" and not LINK.get("relief_done"):
+                reply["relief"] = {"id": want["id"], "n": want["n"], "idle": want["idle"]}
+            if LINK.get("hold_aside"):          # stepping aside did not help the last times
+                reply["hold_aside"] = True
+            body = json.dumps(reply).encode()
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -4631,6 +4683,550 @@ def chrome_detail(counts) -> str:
         return (phrase[0].upper() + phrase[1:] + " What is left is the tabs you are using and Chrome itself, so "
                 "closing tabs gives little back. Quitting and reopening Chrome gives back the most.")
     return phrase[0].upper() + phrase[1:] + " Closing duplicate tabs is the quickest win. They stay in History."
+
+
+# --------------------------------------------------------------------------
+# Slowdowns during AI work: mark them, relieve them, check whether that helped
+# --------------------------------------------------------------------------
+# Three things, built for an 8 GB Mac on which an AI task, a browser and the owner's typing all
+# want the same memory (slowdown.py holds the rules; this is the wiring):
+#
+#   1. "It felt slow just now" on the shield. One click marks the moment and says what this Mac
+#      was doing in the minute before: struggling, calm, or not measured.
+#   2. Relief around the AI work, off unless the owner turns it on. Heavy disk scans wait for a
+#      quiet moment, and when it is slow during AI work Guardian may offer ONE small, reversible
+#      thing: a few Chrome tabs nobody has looked at go to sleep. The extension decides which,
+#      under its own rules (never the tab in front, a draft, a call, an AI conversation, or a tab
+#      it knows nothing about), and looks at each again just before it acts.
+#   3. Did it help? Every action is followed for ten minutes, the owner can say better, same or
+#      worse, and what does not help is held back.
+#
+# What is always on is the measuring. A trial (`guardian trial start`) switches the relief on and
+# off by the calendar, so days with and without it can be compared from the same readings.
+
+BROWSER_APPS = ("Google Chrome",)
+RELIEF_EXTENSION = (0, 5, 2)        # the first extension that understands a relief request
+RATE_WORDS = ("better", "same", "worse")
+DAY_WORDS = {"smooth": "Smooth", "some": "A few stalls", "often": "Often slow"}
+ACTION_LABELS = {"tabs-relief": "putting tabs to sleep", "tabs-aside": "Chrome stepping aside",
+                 "refresh": "the refresh", "trim": "trimming idle helpers", "quit-app": "quitting the unused app",
+                 "simulator": "shutting down the simulator"}
+
+
+def outcome_key(action: str, key: str = "") -> str:
+    """Outcomes are remembered per kind of action; a refresh per app (one app's refresh not
+    helping says nothing about another's)."""
+    return f"refresh:{key}" if action == "refresh" else (action or "?")
+
+
+def slow_new(events=None) -> dict:
+    """The watch loop's short memory: the last hour of readings, open follow-ups, the offer on the
+    shield, and how each kind of action went lately (rebuilt from the diary after a restart, so a
+    back-off is not forgotten)."""
+    st = {"recent": deque(maxlen=120), "trig": {}, "follows": [], "tapped": deque(maxlen=60), "offer": None,
+          "outcomes": {}, "rate": None, "held": {}, "ohead": None, "starts": {}, "snooze": 0.0,
+          "day_note": None, "ai_s": {}}
+    by_id = {}
+    for e in events or []:
+        try:
+            ts = datetime.fromisoformat(e["ts"]).timestamp()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if e.get("kind") == "outcome" and e.get("of") == "action" and e.get("stage") == "at10":
+            o = {"ts": ts, "id": e.get("id"), "verdict": e.get("verdict"), "rating": None}
+            st["outcomes"].setdefault(outcome_key(e.get("action"), e.get("key")), []).append(o)
+            by_id[e.get("id")] = o
+        elif e.get("kind") == "rating" and e.get("id") in by_id:
+            by_id[e["id"]]["rating"] = e.get("value")
+        elif e.get("kind") == "trigger":
+            st["trig"]["last"] = max(st["trig"].get("last", 0.0), ts)
+    return st
+
+
+def slow_tap(st: dict):
+    """A listener for the diary: actions Guardian (or the owner, through Guardian) just took are
+    put on a list the watch loop reads at its next look. Called from any thread; it only appends."""
+    def tap(rec: dict):
+        if rec.get("kind") in ("refresh", "trim", "idle_app", "devtools", "chrome", "relief") \
+                and not rec.get("dry_run") and not rec.get("simulated"):
+            st["tapped"].append(rec)
+    return tap
+
+
+def vm_peek_rates(now: float = None):
+    """Memory moved per second since the last regular look, read now, without disturbing the
+    regular measurement. None when there is nothing to compare with (or off a Mac)."""
+    hist = _vm_prev.get("hist") or []
+    if not IS_MAC or not hist:
+        return None
+    now = now or time.time()
+    return vm_rates(hist[-1][1], vm_counters(sh(["vm_stat"])), now - hist[-1][0])
+
+
+def slow_observe(cfg: dict, snap: dict, menu: dict, now: float, ops=None) -> dict:
+    """Once per look, before the sample is written: who is at the Mac and for what, and one more
+    reading in the short memory that the mark and the follow-ups read."""
+    st = menu.setdefault("slow", slow_new())
+    rcfg = cfg.get("relief") or {}
+    ops = ops or (MacAppOps() if IS_MAC else None)
+    front = (ops.front_app() if ops else "") or ""
+    idle_s = ops.user_idle() if ops else None
+    ai_tab = bool(LINK.get("ai_tab")) and now - LINK.get("ai_tab_ts", 0.0) < 150
+    ai_front = front in set(cfg.get("ai_apps") or []) or (front in BROWSER_APPS and ai_tab)
+    busy_s = float(rcfg.get("agent_busy_minutes", 5)) * 60
+    ages = [agent_age(menu, cfg, app) for app in (cfg.get("refresh") or {}).get("activity_paths") or {}]
+    agent_busy = any(a is not None and a < busy_s for a in ages)
+    use = slowdown.use_of(idle_s, ai_front, agent_busy, float(rcfg.get("away_minutes", 5)) * 60)
+    cond = slowdown.trial_condition(cfg.get("trial") or {}, now)
+    s = snap["sample"]
+    s["use"], s["cond"] = use, (cond or "")
+    LINK["cond"] = cond or ""
+    snap.update(front=front, use=use, agent_busy=agent_busy, idle_s=idle_s)
+    last = st["recent"][-1] if st["recent"] else None
+    r = slowdown.reading(s, use, front)
+    if use == "ai" and last is not None and 0 < r["ts"] - last["ts"] <= 300:
+        day = slowdown.trial_day(now).isoformat()
+        st["ai_s"] = {day: st["ai_s"].get(day, 0.0) + min(r["ts"] - last["ts"], 2 * cfg["interval_seconds"])}
+    st["recent"].append(r)
+    return st
+
+
+def slow_backoff(st: dict, action: str, now: float, by_measure: bool = True, cfg: dict = None) -> float:
+    """Until when this kind of action is held back (0.0: it is not). From its outcomes of the last
+    three days. by_measure False: only the owner's own word counts (for a refresh, which usually
+    runs while nobody is at the Mac to feel a difference). With `cfg`: only while relief is on,
+    so that with relief off (and on a trial's days without) Guardian acts exactly as it did
+    before any of this existed."""
+    if cfg is not None and not slowdown.relief_on(cfg, now):
+        return 0.0
+    outs = [o for o in (st or {}).get("outcomes", {}).get(action, []) if now - o["ts"] < 3 * 86400]
+    if not by_measure:
+        outs = [o for o in outs if o.get("rating")]
+    hours = slowdown.backoff_hours(outs)
+    return outs[-1]["ts"] + hours * 3600 if hours else 0.0
+
+
+def scans_wait(cfg: dict, snap: dict, menu: dict, job: str, now: float) -> bool:
+    """Should this heavy disk job (a census of tens of GB, the daily tidy-up, the "Free up disk
+    space" measurement) wait? Yes while relief is on and the owner is doing AI work, or is at the
+    Mac while memory is tight. Never when the disk is nearly full (then the scan is the help),
+    and never for longer than relief.defer_max_hours. Says so in the diary once per wait."""
+    rcfg = cfg.get("relief") or {}
+    st = menu.setdefault("slow", slow_new())
+    held = st["held"]
+    use = snap.get("use")
+    busy = use == "ai" or (use in ("on", "?") and under_pressure(snap["sample"], cfg))
+    cond = slowdown.trial_condition(cfg.get("trial") or {}, now)
+    tag = {"cond": cond} if cond else {}
+    wait = (busy and rcfg.get("defer_scans", True) and slowdown.relief_on(cfg, now)
+            and not disk_emergency(snap["sample"], cfg)
+            and now - held.get(job, now) < float(rcfg.get("defer_max_hours", 12)) * 3600)
+    if wait:
+        if job not in held:
+            held[job] = now
+            log_event("defer", job=job, phase="held", use=use, **tag)
+        return True
+    if job in held:
+        log_event("defer", job=job, phase="run", waited_min=round((now - held.pop(job)) / 60), **tag)
+    return False
+
+
+def relief_request(st: dict, offer: dict, now: float):
+    """Hand the request to the extension: it asks once a minute and finds it in the answer."""
+    offer.update(state="sent", sent=now)
+    LINK["relief"] = {"id": offer["id"], "n": offer["n"], "idle": offer["idle"], "until": now + 180}
+    LINK.pop("relief_done", None)
+    st["offer"] = offer
+
+
+def relief_consider(cfg: dict, snap: dict, menu: dict, st: dict, f: dict, now: float, log) -> str:
+    """A trigger fired and relief is on: is there one small, reversible thing to offer? Returns
+    what was decided ('offered', 'sent', or the reason nothing was)."""
+    rcfg = cfg.get("relief") or {}
+    tabs = LINK.get("tabs") or {}
+    running = {g["key"] for g in snap["groups"]}
+    if snap.get("quiet") or (snap.get("front") or "") in (rcfg.get("call_apps") or []):
+        why = "a call or a presentation is running"
+    elif "Google Chrome" not in running:
+        why = "Chrome is not running"
+    elif not LINK["seen"] or now - LINK["seen"] > 180:
+        why = "the Chrome extension is not answering"
+    elif version_tuple(LINK.get("ext")) < RELIEF_EXTENSION:
+        why = f"the Chrome extension is older than {'.'.join(map(str, RELIEF_EXTENSION))}"
+    elif tabs and not tabs.get("ready"):
+        why = "no tab is idle and safe to put to sleep"
+    elif now < st.get("snooze", 0.0):
+        why = "you said not now"
+    elif slow_backoff(st, "tabs-relief", now) > now:
+        why = "it did not help the last times, so it is held back"
+    elif st.get("offer") and st["offer"].get("state") in ("offered", "sent"):
+        why = "an earlier offer is still open"
+    else:
+        why = ""
+    if why:
+        log("relief", phase="none-eligible", id=f["id"], why=why)
+        return why
+    offer = {"id": int(f["t0"]), "follow": f["id"], "t": now, "n": int(rcfg.get("tabs_max", 5)),
+             "idle": int(rcfg.get("tab_idle_minutes", 10)),
+             "until": now + float(rcfg.get("offer_minutes", 10)) * 60, "state": "offered"}
+    if rcfg.get("consent") == "auto" and cfg["mode"] == "act":
+        relief_request(st, offer, now)
+        log("relief", phase="accepted", id=offer["id"], by="auto", n=offer["n"])
+        return "sent"
+    st["offer"] = offer
+    menu["dirty"] = True
+    log("relief", phase="offered", id=offer["id"], n=offer["n"])
+    notify("Guardian", f"It is slow while you work. Guardian can put up to {offer['n']} Chrome tabs you have not "
+                       f"looked at for {offer['idle']} minutes to sleep; they come back on a click. Yes or no is "
+                       "behind the shield.", cfg)
+    return "offered"
+
+
+def slow_note_action(st: dict, e: dict, recent: list, lagcfg: dict, now: float):
+    """One diary line about something that was done. Returns a new follow-up, or None when the
+    line is not a finished action. A refresh takes minutes, so its 'before' is from its start."""
+    kind = e.get("kind")
+    act = key = None
+    info = {}
+    if kind == "refresh":
+        if e.get("phase") == "started":
+            st["starts"][e.get("app")] = slowdown.window_stats(recent, now - slowdown.BEFORE_S, now, lagcfg)
+        elif e.get("phase") == "done":
+            act, key = "refresh", e.get("app")
+            info = {"memory_back_mb": e.get("memory_back_mb"), "disk_back_mb": e.get("caches_freed_mb")}
+    elif kind == "trim" and e.get("closed"):
+        act, key, info = "trim", e.get("app"), {"memory_back_mb": e.get("mb"), "n": e.get("closed")}
+    elif kind == "idle_app" and e.get("phase") == "quit":
+        act, key, info = "quit-app", e.get("app"), {"memory_back_mb": e.get("mb")}
+    elif kind == "devtools" and e.get("phase") == "shutdown":
+        act, key = "simulator", "iOS Simulator"
+    elif kind == "chrome" and e.get("stepped_aside"):
+        act, key, info = "tabs-aside", "Google Chrome", {"n": e.get("stepped_aside")}
+    elif kind == "relief" and e.get("phase") == "done" and e.get("slept"):
+        act, key, info = "tabs-relief", "Google Chrome", {"n": e.get("slept")}
+    if not act:
+        return None
+    before = st["starts"].pop(key, None) if act == "refresh" else None
+    f = slowdown.follow_new("action", now, recent, lagcfg, before=before, action=act, key=key,
+                            **{k: v for k, v in info.items() if v is not None})
+    st["follows"].append(f)
+    return f
+
+
+def slow_tick(cfg: dict, snap: dict, menu: dict, now: float, dry_run: bool = False) -> list:
+    """Once per look, after the sample is written: actions just taken get a follow-up, the
+    trigger is checked (the same whether relief is on or off), offers run out, follow-ups whose
+    time has come are written down, and Guardian's own cost is noted hourly. Returns the diary
+    lines it wrote."""
+    st = menu.setdefault("slow", slow_new())
+    rcfg, lagcfg = cfg.get("relief") or {}, cfg["lag"]
+    recent = list(st["recent"])
+    cond = slowdown.trial_condition(cfg.get("trial") or {}, now)
+    tag = {"cond": cond} if cond else {}
+    logged = []
+
+    def log(kind, **fields):
+        logged.append(log_event(kind, **fields, **tag))
+
+    while st["tapped"]:
+        f = slow_note_action(st, st["tapped"].popleft(), recent, lagcfg, now)
+        if f:
+            log("outcome", of="action", stage="start", id=f["id"], action=f["info"]["action"], key=f["info"].get("key"),
+                before=f["before"], **{k: v for k, v in f["info"].items() if k not in ("action", "key")})
+    # ---- the trigger: two slow readings in a row during AI work, relief on or off
+    r = recent[-1] if recent else None
+    on = slowdown.relief_on(cfg, now)
+    if r and now - r["ts"] <= 2 * cfg["interval_seconds"] and slowdown.trigger_step(
+            st["trig"], r, lagcfg, int(rcfg.get("trigger_samples", 2)),
+            float(rcfg.get("trigger_cooldown_minutes", 15)) * 60):
+        f = slowdown.follow_new("trigger", r["ts"], recent, lagcfg)
+        st["follows"].append(f)
+        log("trigger", id=f["id"], before=f["before"], front=r.get("front"), relief=on,
+            by=[b["key"] for b in r.get("by") or [] if b.get("key")])
+        if on and not dry_run and cfg["mode"] != "observe":
+            relief_consider(cfg, snap, menu, st, f, now, log)
+    # ---- the offer on the shield, and the request the extension has or has not answered
+    offer = st.get("offer")
+    if offer and offer["state"] == "offered" and now >= offer["until"]:
+        offer["state"] = "ignored"
+        menu["dirty"] = True
+        log("relief", phase="ignored", id=offer["id"])
+    elif offer and offer["state"] == "sent":
+        done = LINK.get("relief_done")
+        if done and done.get("id") == offer["id"]:
+            offer["state"] = "done"
+            LINK.pop("relief", None)
+            if not done.get("slept"):
+                log("relief", phase="none-eligible", id=offer["id"], why="the extension found no tab safe to sleep",
+                    looked=done.get("looked"))
+            elif cfg.get("notify_level") == "all" or rcfg.get("consent") == "auto":
+                notify("Guardian", f"Put {done['slept']} unused Chrome tab{'s' if done['slept'] != 1 else ''} to "
+                                   "sleep because it was slow while you worked. They reload on a click.", cfg)
+        elif now >= offer["sent"] + 180:
+            offer["state"] = "lapsed"
+            LINK.pop("relief", None)
+            log("relief", phase="eased-first" if LINK.get("lag", "none") == "none" else "no-answer", id=offer["id"])
+    # ---- follow-ups: about two minutes after, about ten minutes after
+    for f in list(st["follows"]):
+        stage = slowdown.follow_step(f, recent, now, lagcfg)
+        if not stage:
+            continue
+        act = f["info"].get("action")
+        fields = {"of": f["kind"], "stage": stage, "id": f["id"], "eased2": slowdown.eased(f["at2"])}
+        if act:
+            fields.update(action=act, key=f["info"].get("key"))
+        if stage == "at2":
+            log("outcome", at2=f["at2"], **fields)
+            if act and (f["before"] or {}).get("slow"):     # only worth a question when it had been slow
+                st["rate"] = {"id": f["id"], "action": act, "key": f["info"].get("key"), "t0": f["t0"],
+                              "label": ACTION_LABELS.get(act, act), "until": now + 30 * 60}
+                menu["dirty"] = True
+        else:
+            verdict = slowdown.follow_verdict(f)
+            log("outcome", at10=f["at10"], eased10=slowdown.eased(f["at10"]), verdict=verdict, **fields)
+            st["follows"].remove(f)
+            if act:
+                okey = outcome_key(act, f["info"].get("key"))
+                rated = next((o for o in st["outcomes"].get(okey, []) if o.get("id") == f["id"]), None)
+                if rated:
+                    rated["verdict"] = verdict
+                else:
+                    st["outcomes"].setdefault(okey, []).append({"ts": f["t0"], "id": f["id"], "verdict": verdict,
+                                                                "rating": None})
+                del st["outcomes"][okey][:-12]
+    if st.get("rate") and now >= st["rate"]["until"]:
+        st["rate"] = None
+        menu["dirty"] = True
+    LINK["hold_aside"] = slow_backoff(st, "tabs-aside", now, cfg=cfg) > now
+    # ---- what Guardian itself costs: processor seconds of the helper and everything it starts
+    try:
+        import resource
+        me, kids = resource.getrusage(resource.RUSAGE_SELF), resource.getrusage(resource.RUSAGE_CHILDREN)
+        cpu = me.ru_utime + me.ru_stime + kids.ru_utime + kids.ru_stime
+        oh = st.get("ohead")
+        if oh is None:
+            st["ohead"] = {"ts": now, "cpu": cpu}
+        elif now - oh["ts"] >= 3600:
+            log("overhead", cpu_s=round(cpu - oh["cpu"], 1), wall_s=round(now - oh["ts"]),
+                rss_mb=round(me.ru_maxrss / (1048576 if IS_MAC else 1024)))
+            st["ohead"] = {"ts": now, "cpu": cpu}
+    except (ImportError, OSError, ValueError):
+        pass
+    # ---- once a trial day, late in the afternoon: how did it feel?
+    day = slowdown.trial_day(now).isoformat()
+    if cond and st.get("day_note") != day and datetime.fromtimestamp(now).hour >= 16 \
+            and snap.get("use") in ("ai", "on") and st["ai_s"].get(day, 0.0) >= 1800 \
+            and not snap.get("quiet") and not dry_run:
+        st["day_note"] = day
+        notify("Guardian", "How did typing and switching apps feel today? Smooth, a few stalls, or often slow: "
+                           "one click behind the shield.", cfg)
+    return logged
+
+
+def quick_menu(cfg: dict, menu: dict, now: float = None) -> list:
+    """What sits at the top of the shield's menu: the mark, and, while they are open, an offer, a
+    "did it help?" and (on trial days) "how did today feel?". An entry with `children` is a
+    small submenu; the app draws whatever is listed."""
+    now = now or time.time()
+    st = menu.get("slow") or {}
+    out = [{"id": "felt_slow", "label": "It felt slow just now", "args": {}, "symbol": "tortoise.fill"}]
+    offer = st.get("offer")
+    if offer and offer.get("state") == "offered" and now < offer["until"]:
+        out.append({"id": "relief", "symbol": "moon.zzz.fill",
+                    "label": f"Slow while you work: sleep up to {offer['n']} unused Chrome tabs?",
+                    "children": [{"id": "relief_go", "label": "Yes, put them to sleep", "args": {"offer": offer["id"]}},
+                                 {"id": "relief_no", "label": "Not now", "args": {"offer": offer["id"]}}]})
+    rate = st.get("rate")
+    if rate and now < rate["until"]:
+        out.append({"id": "rate", "symbol": "hand.thumbsup.fill", "label": f"Did {rate['label']} help?",
+                    "children": [{"id": "rate", "label": w.capitalize(), "args": {"of": rate["id"], "value": w}}
+                                 for w in RATE_WORDS]})
+    if slowdown.trial_condition(cfg.get("trial") or {}, now):
+        out.append({"id": "rate_day", "symbol": "calendar", "label": "How did typing and switching feel today?",
+                    "children": [{"id": "rate", "label": label, "args": {"of": "day", "value": w}}
+                                 for w, label in DAY_WORDS.items()]})
+    return out
+
+
+def slow_mark(cfg: dict, menu: dict, now: float = None, source: str = "menu") -> dict:
+    """"It felt slow just now": explain the minute before, from readings already taken plus one
+    fresh look at how fast memory is moving, and write the moment down."""
+    now = now or time.time()
+    st = menu.setdefault("slow", slow_new())
+    recent = list(st["recent"])
+    last = recent[-1] if recent else None
+    rates = vm_peek_rates(now)
+    if rates and last and now - last["ts"] >= 5:
+        recent.append(dict(last, ts=now, si=rates.get("swapin_mb_s"), de=rates.get("decompress_mb_s"), by=[]))
+    why = ""
+    if now - HELPER_STARTED < 120:
+        why = "Guardian started less than two minutes ago"
+    elif last and now - last["ts"] > slowdown.MARK_WINDOW_S:
+        why = "Guardian's last look was more than a minute and a half ago"
+    ex = slowdown.explain_mark(recent, now, cfg["lag"], os.cpu_count() or 8, why)
+    cond = slowdown.trial_condition(cfg.get("trial") or {}, now)
+    log_event("mark", verdict=ex["verdict"], causes=ex["causes"], stats=ex["stats"], front=ex["front"],
+              use=ex["use"], paused=pause_until() is not None, source=source, **({"cond": cond} if cond else {}))
+    return ex
+
+
+def slow_text(cfg: dict, now: float = None) -> list:
+    """Status-page lines: the last seven days of marks, triggers and how each action went, then
+    the trial. Counts, verdicts and app names; nothing that was typed, no tab, no address."""
+    now = now or time.time()
+    week = read_events(24 * 7)
+    relief = cfg.get("relief") or {}
+    cond = slowdown.trial_condition(cfg.get("trial") or {}, now)
+    lines = ["## Slow moments during AI work, last 7 days", "",
+             f"- Relief: {'on' if slowdown.relief_on(cfg, now) else 'off'}"
+             + (f" (trial: {'on' if cond == 'enabled' else 'off'} today)" if cond else " (its own switch)")
+             + f"; consent {relief.get('consent', 'ask')}; heavy scans wait: {bool(relief.get('defer_scans', True))}"]
+    marks = [e for e in week if e.get("kind") == "mark"]
+    n = {v: sum(1 for e in marks if e.get("verdict") == v) for v in ("local", "quiet", "unknown")}
+    lines.append(f"- \"It felt slow just now\": {len(marks)} click{'s' if len(marks) != 1 else ''}"
+                 + (f": {n['local']} this Mac, {n['quiet']} this Mac was calm, {n['unknown']} not measured"
+                    if marks else ""))
+    for e in marks[-6:]:
+        st = e.get("stats") or {}
+        rates = (f"{st.get('si_max')} MB/s from disk, {st.get('de_max')} MB/s unsqueezed"
+                 if st.get("valid") else "no readings")
+        lines.append(f"  - {e['ts']}: {e.get('verdict')}" + (f" ({', '.join(e['causes'])})" if e.get("causes") else "")
+                     + f"; {rates}; in front: {e.get('front') or '?'}; use: {e.get('use')}")
+    trig = [e for e in week if e.get("kind") == "trigger"]
+    done = [e for e in week if e.get("kind") == "outcome" and e.get("of") == "trigger" and e.get("stage") == "at10"]
+    lines.append(f"- Triggers (two slow readings in a row during AI work): {len(trig)}"
+                 + (f"; calm two minutes later {sum(1 for e in done if e.get('eased2'))} of {len(done)}, still calm "
+                    f"at ten {sum(1 for e in done if e.get('eased2') and e.get('eased10'))} of {len(done)}" if done else ""))
+    rel = [e for e in week if e.get("kind") == "relief"]
+    if rel:
+        c = lambda *ph: sum(1 for e in rel if e.get("phase") in ph)      # noqa: E731
+        lines.append(f"- Offers: {c('offered')} made, {c('accepted')} taken, {c('declined', 'ignored')} declined or "
+                     f"left, {c('none-eligible')} times nothing safe to do; tabs put to sleep: "
+                     f"{sum(int(e.get('slept') or 0) for e in rel if e.get('phase') == 'done')}")
+        whys = {}
+        for e in rel:
+            if e.get("phase") == "none-eligible":
+                whys[e.get("why")] = whys.get(e.get("why"), 0) + 1
+        for why, k in sorted(whys.items(), key=lambda kv: -kv[1])[:4]:
+            lines.append(f"  - nothing to do, {k}x: {why}")
+    outs = [e for e in week if e.get("kind") == "outcome" and e.get("of") == "action" and e.get("stage") == "at10"]
+    rated = {e.get("id"): e.get("value") for e in week if e.get("kind") == "rating" and e.get("of") == "action"}
+    by = {}
+    for e in outs:
+        by.setdefault(e.get("action"), []).append(e)
+    for act, es in sorted(by.items()):
+        v = lambda w: sum(1 for e in es if e.get("verdict") == w)        # noqa: E731
+        said = [rated[e["id"]] for e in es if e.get("id") in rated]
+        lines.append(f"- After {ACTION_LABELS.get(act, act)} ({len(es)}x): calm and stayed calm {v('lasted')}, slow "
+                     f"again by ten minutes {v('relapsed')}, no change {v('no-change')}, was not slow before "
+                     f"{v('not-slow')}, not measured {v('unknown')}"
+                     + (f"; you said: {', '.join(f'{w} {said.count(w)}' for w in RATE_WORDS if w in said)}" if said else ""))
+    held = [e for e in week if e.get("kind") == "defer" and e.get("phase") == "held"]
+    if held:
+        lines.append(f"- Heavy scans held back for a quiet moment: {len(held)}")
+    oh = [e for e in week if e.get("kind") == "overhead" and e.get("wall_s")]
+    if oh:
+        lines.append(f"- Guardian's own cost: {100 * sum(e['cpu_s'] for e in oh) / sum(e['wall_s'] for e in oh):.1f}% "
+                     f"of one processor core, {max(e.get('rss_mb') or 0 for e in oh)} MB at most")
+    lines.append("")
+    text = trial_report(cfg, now)["text"]
+    if text:
+        lines += [text]
+    return lines
+
+
+def trial_report(cfg: dict, now: float = None) -> dict:
+    """The trial so far, from the diary: {'rows', 'pairs', 'text'}. Empty when none was started."""
+    now = now or time.time()
+    trial = cfg.get("trial") or {}
+    if not trial.get("start"):
+        return {"rows": [], "pairs": [], "text": ""}
+    try:
+        start = datetime.fromisoformat(trial["start"])
+    except ValueError:
+        return {"rows": [], "pairs": [], "text": ""}
+    hours = (datetime.fromtimestamp(now) - start).total_seconds() / 3600 + 24
+    rows = slowdown.trial_table(trial, slowdown.day_measures(read_samples(hours), cfg["lag"], cfg["interval_seconds"]),
+                                slowdown.day_events(read_events(hours)), now)
+    pairs = slowdown.trial_pairs(rows)
+    return {"rows": rows, "pairs": pairs, "text": slowdown.trial_text(trial, rows, pairs, now, cfg["lag"])}
+
+
+def slow_cmd(cfg: dict, wait: float = 8.0):
+    """`guardian slow`: the same as the menu's "It felt slow just now". The running helper has the
+    readings, so the mark is handed to it and its answer printed."""
+    age = helper_age()
+    if age is None or age > 5 * max(30, cfg["interval_seconds"]):
+        print("The helper is not running, so there are no readings to explain the last minute with.")
+        return
+    sent = time.time()
+    write_request("felt_slow")
+    while time.time() - sent < wait:
+        time.sleep(0.5)
+        try:
+            last = json.loads(state_path().read_text()).get("last_action") or {}
+        except (OSError, ValueError):
+            continue
+        if last.get("action") == "felt_slow" and float(last.get("ts") or 0) >= sent - 1:
+            print(last.get("text"))
+            return
+    print("Marked. The helper has not answered yet; its answer will be behind the shield.")
+
+
+TRIAL_START_TEXT = (
+    "For 8 days Guardian turns its relief around AI work off and on by the calendar (off, on, on, off, and again), "
+    "and measures both the same way: how many minutes memory was being shuffled per hour of AI work, and how often "
+    "you clicked \"It felt slow just now\". On the \"on\" days it may offer to put a few unused Chrome tabs to "
+    "sleep and holds heavy disk scans back while you work. Nothing else changes, and you can stop it any time.")
+
+
+def trial_start(cfg: dict, days=8, now: float = None) -> str:
+    now = now or time.time()
+    days = max(4, min(int(days or 8), 28))
+    days -= days % 2                       # whole pairs only
+    start = slowdown.trial_day(now).isoformat()
+    apply_config_change({"trial": {"start": start, "days": days, "stopped": ""}}, f"trial: {days} days from {start}")
+    log_event("trial", phase="start", start=start, days=days, lag=cfg["lag"],
+              relief={k: v for k, v in (cfg.get("relief") or {}).items() if k != "call_apps"})
+    return (f"The slowdown trial runs {days} days from today ({start}). Relief is off on days 1, 4, 5, 8 and on "
+            "on days 2, 3, 6, 7; a trial day runs from 4 am to 4 am.")
+
+
+def trial_stop(cfg: dict) -> str:
+    trial = cfg.get("trial") or {}
+    if not trial.get("start") or trial.get("stopped") or slowdown.trial_index(trial, time.time()) is None:
+        return "No trial is running."
+    # what was measured stays in the report; the day it was stopped on is shown and not compared
+    apply_config_change({"trial": dict(trial, stopped=slowdown.trial_day(time.time()).isoformat())}, "trial: stopped")
+    log_event("trial", phase="stop", start=trial.get("start"))
+    return ("The trial is stopped. Relief is back to what its own switch says "
+            f"({'on' if (cfg.get('relief') or {}).get('enabled') else 'off'}).")
+
+
+def trial_cmd(cfg: dict, args):
+    """`guardian trial start [--days N] | stop | status | report`."""
+    trial = cfg.get("trial") or {}
+    now = time.time()
+    if args.state == "start":
+        print(trial_start(cfg, args.days, now) + " `guardian trial report` shows the numbers; "
+              "`guardian trial stop` ends it.")
+    elif args.state == "stop":
+        print(trial_stop(cfg))
+    elif args.state == "report":
+        print(trial_report(cfg, now)["text"] or "No trial has been started (`guardian trial start`).")
+    else:
+        cond = slowdown.trial_condition(trial, now)
+        idx = slowdown.trial_index(trial, now)
+        if cond:
+            print(f"Trial day {idx + 1} of {trial['days']} (started {trial['start']}): relief is "
+                  f"{'ON' if cond == 'enabled' else 'OFF'} today.")
+        elif trial.get("start"):
+            print(f"The trial that started {trial['start']} "
+                  + (f"was stopped on {trial['stopped']}. " if trial.get("stopped") else f"has run its {trial.get('days')} days. ")
+                  + "`guardian trial report` shows the numbers.")
+        else:
+            print("No trial is running. Relief is "
+                  f"{'on' if (cfg.get('relief') or {}).get('enabled') else 'off'} (its own switch).")
 
 
 def build_issues(cfg: dict, snap: dict, menu: dict) -> list:
@@ -4906,6 +5502,11 @@ def build_state(cfg: dict, snap: dict, menu: dict) -> dict:
         "advanced": bool((cfg.get("menu") or {}).get("advanced")),
         "code": str(Path(__file__).resolve()),
         "menu_extra": menu_extra(cfg),
+        "quick": quick_menu(cfg, menu),
+        "relief": {"on": slowdown.relief_on(cfg, time.time()),
+                   "trial": slowdown.trial_condition(cfg.get("trial") or {}, time.time()) or "",
+                   "consent": (cfg.get("relief") or {}).get("consent", "ask")},
+        "use": snap.get("use") or "?",
         "refresh_why": dict(REFRESH_WHY),
         "settings": {"mode": cfg["mode"], "notify": bool(cfg.get("notify", True)),
                      "notify_level": cfg.get("notify_level", "important"),
@@ -4923,6 +5524,10 @@ def menu_extra(cfg: dict) -> list:
     checked: a tick in front. confirm: asked before the click is sent."""
     mirror_on = bool((cfg.get("mirror") or {}).get("enabled"))
     share_on = (cfg.get("beta") or {}).get("share") is True
+    relief = cfg.get("relief") or {}
+    relief_on, auto = bool(relief.get("enabled")), relief.get("consent") == "auto"
+    trial = cfg.get("trial") or {}
+    cond = slowdown.trial_condition(trial, time.time())
     return [
         {"id": "update_check", "label": "Check for updates", "args": {}},
         {"id": "set", "label": "Keep a status page in Dropbox", "args": {"key": "mirror", "value": not mirror_on},
@@ -4932,6 +5537,15 @@ def menu_extra(cfg: dict) -> list:
                      "so a chat can ask it how this Mac is doing and have it refresh, trim or pause. Nothing else "
                      "in their settings is changed. Quit and reopen those apps afterwards.")},
         {"id": "doctor", "label": "Run a check-up", "args": {}},
+        {"id": "set", "label": "Ease the Mac around my AI work"
+                               + (f" (the trial decides: {'on' if cond == 'enabled' else 'off'} today)" if cond else ""),
+         "args": {"key": "relief", "value": not relief_on}, "checked": relief_on},
+        {"id": "set", "label": "...without asking first (tabs only; they reload on a click)",
+         "args": {"key": "relief_consent", "value": "ask" if auto else "auto"}, "checked": auto},
+        ({"id": "trial", "label": "Stop the slowdown trial\u2026", "args": {"state": "stop"},
+          "confirm": "The trial ends now. What it measured so far stays in the report."} if cond else
+         {"id": "trial", "label": "Start the 8-day slowdown trial\u2026", "args": {"state": "start"},
+          "confirm": TRIAL_START_TEXT}),
     ] + ([
         {"id": "chrome_ext_add", "label": "Add the Chrome extension\u2026", "args": {}},
     ] if extension_missing() else []) + ([
@@ -5033,6 +5647,8 @@ MENU_SETTINGS = {
     "menu_advanced": {True: {"menu": {"advanced": True}}, False: {"menu": {"advanced": False}}},
     "mirror": {True: {"mirror": {"enabled": True}}, False: {"mirror": {"enabled": False}}},
     "share": {True: {"beta": {"share": True}}, False: {"beta": {"share": False}}},
+    "relief": {True: {"relief": {"enabled": True}}, False: {"relief": {"enabled": False}}},
+    "relief_consent": {"ask": {"relief": {"consent": "ask"}}, "auto": {"relief": {"consent": "auto"}}},
     # Basic mode's one switch for refreshes: every listed app by itself when idle and the owner is
     # away, or every listed app asks first. An app set to "never" stays never.
     "refresh_auto": {True: {"refresh": {"apps": {"ChatGPT": "auto", "Claude": "auto"}}},
@@ -5103,6 +5719,13 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
         if key == "share":
             say("Thank you: once a day Guardian sends an anonymous health summary. Turn it off here any time."
                 if value else "Guardian no longer sends a daily summary.")
+        elif key == "relief":
+            say("On. While you do AI work Guardian holds its heavy disk scans back, and when it gets slow it may offer "
+                "to put a few unused Chrome tabs to sleep. The tab in front, drafts, calls and AI chats are never "
+                "touched." if value else "Off. Guardian still measures slow moments; it does nothing about them.")
+        elif key == "relief_consent":
+            say("Guardian puts the tabs to sleep without asking, and tells you." if value == "auto" else
+                "Guardian asks on the shield before it puts tabs to sleep.")
         elif key == "mirror":
             menu["mirrored"] = 0.0          # write it at the next look, not in an hour
             say("The status page is on: Dropbox > Guardian Status. It is rewritten every hour." if value else
@@ -5151,6 +5774,61 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
         menu["trim"] = []
         say(f"Closed {rec['closed']} idle {app} helpers, about {rec['mb'] / 1024:.1f} GB. {app} itself was not touched."
             if rec["closed"] else f"No {app} helper has been idle long enough to trim.")
+    elif action == "felt_slow":
+        ex = slow_mark(cfg, menu)
+        say(ex["short"])
+        notify("Guardian", ex["short"], cfg)
+    elif action in ("relief_go", "relief_no"):
+        st = menu.setdefault("slow", slow_new())
+        offer, now = st.get("offer"), time.time()
+        cond = slowdown.trial_condition(cfg.get("trial") or {}, now)
+        tag = {"cond": cond} if cond else {}
+        if not offer or offer.get("state") != "offered" or offer["id"] != req.get("offer") or now >= offer["until"]:
+            say("That offer has run out; nothing was done.", ok=False)
+            return False
+        if action == "relief_no":
+            offer["state"] = "declined"
+            snooze = float((cfg.get("relief") or {}).get("decline_snooze_minutes", 60))
+            st["snooze"] = now + snooze * 60
+            log_event("relief", phase="declined", id=offer["id"], **tag)
+            say(f"Left as it is. Guardian will not offer this again for {how_long(snooze * 60)}.")
+        else:
+            relief_request(st, offer, now)
+            log_event("relief", phase="accepted", id=offer["id"], by="click", n=offer["n"], **tag)
+            say(f"Chrome is asked to put up to {offer['n']} unused tabs to sleep. It does so within a minute, and "
+                "only if it is still slow then.")
+    elif action == "rate":
+        st = menu.setdefault("slow", slow_new())
+        of, value, now = req.get("of"), req.get("value"), time.time()
+        cond = slowdown.trial_condition(cfg.get("trial") or {}, now)
+        tag = {"cond": cond} if cond else {}
+        rate = st.get("rate")
+        if of == "day" and value in DAY_WORDS:
+            log_event("rating", of="day", value=value, **tag)
+            say("Noted for today. Thank you.")
+        elif rate and of == rate["id"] and value in RATE_WORDS:
+            okey = outcome_key(rate["action"], rate.get("key"))
+            o = next((o for o in st["outcomes"].get(okey, []) if o.get("id") == of), None)
+            if o is None:
+                o = {"ts": rate.get("t0") or now, "id": of, "verdict": None, "rating": None}
+                st["outcomes"].setdefault(okey, []).append(o)
+            o["rating"] = value
+            log_event("rating", of="action", id=of, action=rate["action"], key=rate.get("key"), value=value, **tag)
+            st["rate"] = None
+            say({"better": "Good to know: noted.", "same": "Noted: no difference.",
+                 "worse": "Noted. Guardian holds that back for a day."}[value])
+        else:
+            say("That question has run out.", ok=False)
+            return False
+    elif action == "trial":
+        if req.get("state") == "start":
+            say(trial_start(cfg) + " \"It felt slow just now\" at the top of this menu marks a slow moment.")
+        elif req.get("state") == "stop":
+            say(trial_stop(cfg))
+        else:
+            say("Start or stop: nothing else can be done with the trial from the menu.", ok=False)
+            return False
+        return True
     elif action == "simulator_shutdown":
         ok, why = simulator_shutdown()
         log_event("devtools", what="simulator", phase="shutdown" if ok else "failed", why=why, by="click")
@@ -5868,6 +6546,12 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
     menu = {"dirty": False, "snap": None, "last_action": None, "background": background,
             "archive_state": archive_state, "refresh_state": refresh_state, "access": access,
             "helpers": {}, "helper_cwd": {}, "trim": [], "threads": None, "early": None, "last_auto_trim": 0.0}
+    try:          # follow-ups and back-offs pick up where the diary left them
+        menu["slow"] = slow_new(read_events(72))
+    except Exception as e:
+        log_event("error", error=repr(e), job="slow-start")
+        menu["slow"] = slow_new()
+    EVENT_TAPS[:] = [slow_tap(menu["slow"])]
     if not once and (cfg.get("chrome") or {}).get("step_aside"):
         start_status_server(cfg["chrome"]["port"])
     last_lag_log = 0.0
@@ -5989,6 +6673,10 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                 if once:
                     break
                 menu["snap"] = snapshot(cfg)             # the icon still shows what is going on
+                try:                                     # "It felt slow just now" still has readings to explain
+                    slow_observe(cfg, menu["snap"], menu, time.time())
+                except Exception as e:
+                    log_event("error", error=repr(e), job="slow", where=error_where(e))
                 write_state(build_state(cfg, menu["snap"], menu))
                 idle(cycle_start)
                 continue
@@ -5998,6 +6686,10 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
             if simulate:
                 snap["sample"].update(simulate)
                 snap["sample"]["simulated"] = True
+            try:              # who is at the Mac, and for what: written with the sample
+                slow_observe(cfg, snap, menu, time.time())
+            except Exception as e:
+                log_event("error", error=repr(e), job="slow", where=error_where(e))
             decisions = engine.step(snap["sample"], snap["procs"])
             if not simulate:
                 log_sample(snap["sample"], snap["groups"])
@@ -6012,7 +6704,9 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                 if lag_level(snap["sample"], cfg) != "none":
                     menu["last_slow"] = time.time()
                 refresh_tick(cfg, snap, refresh_state, background, time.time(), dry_run=dry_run,
-                             last_slow=menu["last_slow"])
+                             last_slow=menu["last_slow"],
+                             held=lambda app: slow_backoff(menu.get("slow"), f"refresh:{app}", time.time(),
+                                                           by_measure=False, cfg=cfg) > time.time())
                 if access["blocked"] and time.time() - access["ts"] > 600:
                     again = access_check(cfg)          # has the owner allowed it since?
                     if again["blocked"] != access["blocked"]:
@@ -6020,10 +6714,11 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                                   notified=False)
                         archive_state["scan"], archive_state["next_check"] = None, 0.0
                     access = menu["access"] = again
-                archive_tick(cfg, snap, archive_state, background, time.time(), dry_run=dry_run)
+                archive_tick(cfg, snap, archive_state, background, time.time(), dry_run=dry_run,
+                             hold=lambda: scans_wait(cfg, snap, menu, "archive-scan", time.time()))
                 # ---- idle apps and the simulator: who has not been used while memory stayed tight
                 t_now = time.time()
-                snap["front"] = MacAppOps().front_app() if IS_MAC else ""
+                snap["front"] = snap.get("front") or (MacAppOps().front_app() if IS_MAC else "")
                 idle_state = menu.setdefault("idle", {})
                 idle_track(idle_state, snap["groups"], snap["front"], t_now, cfg, under_pressure(snap["sample"], cfg))
                 idle_tick(cfg, snap, idle_state, t_now, dry_run=dry_run)
@@ -6043,7 +6738,8 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                 if fell and t_now - last_drop_alert > 3 * 3600 and not background.busy():
                     last_drop_alert = last_ledger = t_now
                     background.submit("disk-drop", lambda fell=fell, q=snap["quiet"]: disk_drop_job(cfg, fell, q))
-                elif t_now - last_ledger > dcfg["ledger_hours"] * 3600 and not background.busy():
+                elif t_now - last_ledger > dcfg["ledger_hours"] * 3600 and not background.busy() \
+                        and not scans_wait(cfg, snap, menu, "ledger", t_now):
                     last_ledger = t_now
                     background.submit("ledger", write_ledger)
                 if guard is None:
@@ -6053,7 +6749,7 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                 if free_gb is not None and free_gb < cfg["disk_floor_gb"] and dcfg.get("offer_free_space", True) \
                         and cfg["mode"] != "observe" and not snap["quiet"] and not dry_run \
                         and t_now - menu.get("free_space_offered", 0.0) > (4 * 3600 if urgent else 86400) \
-                        and not background.busy():
+                        and not background.busy() and not scans_wait(cfg, snap, menu, "free-space", t_now):
                     present = MacAppOps().user_idle() if IS_MAC else None
                     # At the Mac, but not in the middle of typing (a dialog takes the keyboard).
                     if present is not None and cfg["refresh"].get("ask_pause_seconds", 10) <= present < 600:
@@ -6088,7 +6784,8 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
             # caches when they are big or the disk is tight. Nothing in the review tier, ever.
             now = datetime.now()
             if cfg["mode"] == "act" and not snap["quiet"] and hygiene_due(now, last_hygiene, cfg, up_since) \
-                    and not background.busy():
+                    and not background.busy() and not (
+                        not simulate and scans_wait(cfg, snap, menu, "hygiene", now.timestamp())):
                 last_hygiene = now.timestamp()
 
                 def hygiene_job(cfg=cfg, sample=snap["sample"], running=running_apps(snap["procs"])):
@@ -6120,7 +6817,7 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                 snap["sample"]["lag"] = lag_now
                 LINK.update(lag=lag_now if not snap["quiet"] else "none", ts=time.time())
                 if lag_now != "none":
-                    snap["front"] = MacAppOps().front_app() if IS_MAC else ""
+                    snap["front"] = snap.get("front") or (MacAppOps().front_app() if IS_MAC else "")
                     if time.time() - last_lag_log > 600:
                         last_lag_log = time.time()
                         log_event("lag", level=lag_now, swapin_mb_s=snap["sample"].get("swapin_mb_s"),
@@ -6171,6 +6868,10 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                     auto_trim(cfg, menu, snap["procs"], t_now, "critical", snap["quiet"])
                 elif lag_now == "slow" and not dry_run:        # already slow is a better reason than "soon"
                     auto_trim(cfg, menu, snap["procs"], t_now, "slow", snap["quiet"])
+                try:          # triggers, offers and follow-ups: slow moments during AI work
+                    slow_tick(cfg, snap, menu, time.time(), dry_run=dry_run)
+                except Exception as e:
+                    log_event("error", error=repr(e), job="slow", where=error_where(e))
             menu["snap"] = snap
             write_state(build_state(cfg, snap, menu))
         except Exception as e:
@@ -6747,7 +7448,7 @@ def run_tests(repo: Path = None, timeout: int = 600) -> dict:
     to run them. Returns per-file ok and the last line of each."""
     repo = repo or repo_dir()
     out = {"ok": True, "files": {}}
-    for name in ("test_guardian.py", "test_scratch.py", "test_archive.py"):
+    for name in ("test_guardian.py", "test_scratch.py", "test_archive.py", "test_slowdown.py"):
         if not (repo / name).exists():
             continue
         try:
@@ -7372,6 +8073,10 @@ def mirror_text(cfg: dict, doctor_text: str = "") -> str:
     lines += ["", "About 2,880 looks is a full day awake. \"Tight\" is the share of looks with macOS under memory "
                   "pressure; \"slow spells\" are the times memory was being shuffled fast enough to feel.", "",
               render_report(24).replace("# Guardian report", "## Report")]
+    try:
+        lines += slow_text(cfg)
+    except Exception as e:           # a new section must never cost the page
+        lines += [f"(the slow-moments section failed: {e!r})", ""]
     fs = [e for e in read_events(72) if e.get("kind") == "free_space" and e.get("phase") in ("moved", "auto-skipped")][-6:]
     if fs:
         lines += ["## Free up disk space, last 3 days", ""]
@@ -8159,6 +8864,10 @@ def main(argv=None):
     sub.add_parser("threads", help="agent threads written recently, with the size of their histories")
     p = sub.add_parser("menu", help="install | uninstall | status: the shield in the menu bar")
     p.add_argument("state", nargs="?", choices=["install", "uninstall", "status"], default="status")
+    p = sub.add_parser("trial", help="start | stop | status | report: compare days with and without relief around AI work")
+    p.add_argument("state", nargs="?", default="status", choices=["start", "stop", "status", "report"])
+    p.add_argument("--days", type=int, default=8)
+    sub.add_parser("slow", help="mark \"it felt slow just now\" and say what this Mac was doing in the minute before")
     p = sub.add_parser("autopilot", help="on | off | status: always running and optimizing on its own")
     p.add_argument("state", nargs="?", choices=["on", "off", "status"], default="status")
     args = ap.parse_args(argv)
@@ -8226,6 +8935,10 @@ def main(argv=None):
         print(f"sent (if nothing appeared: {settings_names()[0]} > Notifications > Script Editor / osascript)")
     elif args.cmd == "config":
         config_cmd(cfg, args)
+    elif args.cmd == "trial":
+        trial_cmd(cfg, args)
+    elif args.cmd == "slow":
+        slow_cmd(cfg)
     elif args.cmd == "autopilot":
         autopilot_cmd(cfg, args, script)
     elif args.cmd == "menu":

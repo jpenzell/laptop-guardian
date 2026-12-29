@@ -2822,12 +2822,15 @@ class LagTests(unittest.TestCase):
         g.log_sample(self.real(), [{"key": "ChatGPT", "rss_mb": 5570}])
         g.log_sample(sample(level=1, free=60), [])
         lines = g.SAMPLES_PATH.read_text().splitlines()
-        self.assertTrue(lines[0].endswith("\ttop\tswapin_mb_s\tdecompress_mb_s\tbusiest"))
-        self.assertTrue(lines[1].endswith("\tChatGPT=5570\t161.9\t652.3\t"))
-        self.assertTrue(lines[2].endswith("\t\t\t\t"), "no reading is an empty cell, not a zero")
+        self.assertTrue(lines[0].endswith("\ttop\tswapin_mb_s\tdecompress_mb_s\tbusiest\tuse\tcond"))
+        self.assertTrue(lines[1].endswith("\tChatGPT=5570\t161.9\t652.3\t\t\t"))
+        self.assertTrue(lines[2].endswith("\t\t\t\t\t\t"), "no reading is an empty cell, not a zero")
         who = [{"key": "ChatGPT", "share": 62, "per_s": 9000}, {"key": "Dropbox", "share": 9, "per_s": 1300}]
         g.log_sample(dict(self.real(), blame=who), [{"key": "ChatGPT", "rss_mb": 5570}])
-        self.assertTrue(g.SAMPLES_PATH.read_text().splitlines()[3].endswith("\t161.9\t652.3\tChatGPT=62;Dropbox=9"))
+        self.assertTrue(g.SAMPLES_PATH.read_text().splitlines()[3].endswith("\t161.9\t652.3\tChatGPT=62;Dropbox=9\t\t"))
+        # who was at the Mac and the trial's condition ride along, for the trial's arithmetic
+        g.log_sample(dict(self.real(), use="ai", cond="enabled"), [])
+        self.assertTrue(g.SAMPLES_PATH.read_text().splitlines()[4].endswith("\t161.9\t652.3\t\tai\tenabled"))
         self.assertEqual(lines[1].split("\t")[6], "28", "older columns stay where every reader expects them")
 
     def test_an_old_diary_gets_the_names_of_the_newer_columns(self):
@@ -2860,7 +2863,7 @@ class LagTests(unittest.TestCase):
         g.LINK.update(lag="severe", ts=123.0, seen=0.0)
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/status", timeout=5) as r:
             body = g.json.loads(r.read())
-        self.assertEqual(body, {"v": 1, "lag": "severe", "ts": 123.0, "ext": g.bundled_extension_version()},
+        self.assertEqual(body, {"v": 2, "lag": "severe", "ts": 123.0, "ext": g.bundled_extension_version()},
                          "how the Mac is doing, which extension version is on this Mac, and nothing else")
         self.assertAlmostEqual(g.LINK["seen"], g.time.time(), delta=5)
         with self.assertRaises(urllib.error.HTTPError) as cm:
@@ -4205,8 +4208,9 @@ class NoTerminalTests(unittest.TestCase):
     def test_the_list_the_app_draws(self):
         extra = g.menu_extra(self.cfg)
         self.assertEqual([e["id"] for e in extra],
-                         ["update_check", "set", "mcp_install", "doctor", "feedback", "set"])
-        self.assertEqual(extra[5]["args"]["key"], "share")
+                         ["update_check", "set", "mcp_install", "doctor", "set", "set", "trial", "feedback", "set"])
+        self.assertEqual(extra[8]["args"]["key"], "share")
+        self.assertEqual([extra[4]["args"]["key"], extra[5]["args"]["key"]], ["relief", "relief_consent"])
         mirror = extra[1]
         self.assertEqual((mirror["args"], mirror["checked"]), ({"key": "mirror", "value": True}, False))
         on = g.menu_extra(dict(self.cfg, mirror={"enabled": True}))[1]
@@ -5127,6 +5131,599 @@ class CloudMoveTests(unittest.TestCase):
             issue = next(i for i in g.build_issues(self.cfg, snap, menu) if i["id"] == "cloud-uploading")
         self.assertIn("2 moved items are still uploading (5.1 GB)", issue["title"])
         self.assertNotIn("action", issue)
+
+
+class SlowdownWiringTests(unittest.TestCase):
+    """Slow moments during AI work: the mark, the trigger, the offer, the follow-up and the
+    hold-backs, as the helper wires them (the arithmetic itself is in test_slowdown.py)."""
+
+    class Ops:
+        def __init__(self, front="ChatGPT", idle=5.0):
+            self.front, self.idle = front, idle
+
+        def front_app(self):
+            return self.front
+
+        def user_idle(self):
+            return self.idle
+
+    def setUp(self):
+        self.tmp = g.Path(tempfile.mkdtemp(dir=SANDBOX))
+        self.saved = (g.LOG_DIR, g.EVENTS_PATH, g.SAMPLES_PATH, g.HOME, g.CONFIG_DIR, g.CONFIG_PATH, g.CONFIG_HISTORY)
+        g.LOG_DIR, g.EVENTS_PATH, g.SAMPLES_PATH = self.tmp, self.tmp / "events.jsonl", self.tmp / "samples.tsv"
+        g.HOME = self.tmp / "home"
+        g.HOME.mkdir()
+        g.CONFIG_DIR = self.tmp / "cfg"
+        g.CONFIG_PATH, g.CONFIG_HISTORY = g.CONFIG_DIR / "config.json", g.CONFIG_DIR / "config-history.jsonl"
+        self.cfg = g.load_config(g.CONFIG_PATH)
+        self.link = dict(g.LINK)
+        g.LINK.update(lag="slow", seen=0.0, ext=None, tabs=None, ai_tab=False, ai_tab_ts=0.0)
+        for k in ("relief", "relief_done", "hold_aside", "cond"):
+            g.LINK.pop(k, None)
+        self.said = []
+        patcher = mock.patch.object(g, "notify", lambda title, body, cfg: self.said.append(body))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.taps = list(g.EVENT_TAPS)
+        self.ages = {}
+        self.menu = {"background": g.Background(), "dirty": False, "last_action": None,
+                     "activity_age": lambda app: self.ages.get(app), "slow": g.slow_new()}
+        g.EVENT_TAPS[:] = [g.slow_tap(self.menu["slow"])]
+        self.ops = self.Ops()
+        self.t = 1_800_000_000.0
+
+    def tearDown(self):
+        g.EVENT_TAPS[:] = self.taps
+        g.LINK.clear()
+        g.LINK.update(self.link)
+        g.LOG_DIR, g.EVENTS_PATH, g.SAMPLES_PATH, g.HOME, g.CONFIG_DIR, g.CONFIG_PATH, g.CONFIG_HISTORY = self.saved
+
+    def relief(self, **kw):
+        self.cfg["relief"] = dict(self.cfg["relief"], enabled=True, **kw)
+
+    def chrome_ready(self, ext="0.5.2"):
+        g.LINK.update(seen=self.t, ext=ext, tabs={"tabs": 30, "ready": 6, "active": 1})
+
+    def look(self, si=2.0, de=50.0, step=30.0, level=2, disk=100, quiet="", chrome=True):
+        """One pass of the loop: observe, then tick. Returns the diary lines the tick wrote."""
+        self.t += step
+        groups = [{"key": "ChatGPT", "rss_mb": 3000, "n": 20}] + ([{"key": "Google Chrome", "rss_mb": 2500, "n": 30}] if chrome else [])
+        snap = {"sample": dict(sample(level=level, free=25, disk=disk, ts=self.t), swapin_mb_s=si, decompress_mb_s=de,
+                               pressure_read=True, load1=2.0,
+                               blame=[{"key": "ChatGPT", "share": 60}]),
+                "groups": groups, "procs": [], "quiet": quiet}
+        g.slow_observe(self.cfg, snap, self.menu, self.t, ops=self.ops)
+        self.snap = snap
+        return g.slow_tick(self.cfg, snap, self.menu, self.t)
+
+    def kinds(self, lines):
+        return [(e["kind"], e.get("phase") or e.get("stage")) for e in lines]
+
+    def events(self, kind):
+        return [e for e in g.read_events(1) if e.get("kind") == kind]
+
+    def click(self, action, **args):
+        return g.handle_request(dict(args, action=action, ts=g.time.time(), id="click-1"), self.cfg, self.menu)
+
+    # ---- who is at the Mac, and for what
+
+    def test_use_is_read_from_the_app_in_front_the_keyboard_and_running_agents(self):
+        def use(front, idle, ai_tab=None, agent=None):
+            self.ops.front, self.ops.idle = front, idle
+            g.LINK.update(ai_tab=bool(ai_tab), ai_tab_ts=self.t + 30 if ai_tab is not None else 0.0)
+            self.ages = {"ChatGPT": agent} if agent is not None else {}
+            self.look()
+            return self.snap["sample"]["use"]
+        self.assertEqual(use("ChatGPT", 5), "ai")
+        self.assertEqual(use("Claude", 5), "ai")
+        self.assertEqual(use("Finder", 5), "on")
+        self.assertEqual(use("Google Chrome", 5, ai_tab=True), "ai", "an AI conversation in the tab in front")
+        self.assertEqual(use("Google Chrome", 5, ai_tab=False), "on")
+        self.assertEqual(use("Finder", 5, ai_tab=True), "on", "the tab only counts while Chrome is in front")
+        self.assertEqual(use("Finder", 5, agent=60), "ai", "an agent job wrote a minute ago")
+        self.assertEqual(use("Finder", 5, agent=3600), "on")
+        self.assertEqual(use("ChatGPT", 900, agent=60), "away", "nobody at the Mac: not the owner's AI hour")
+        self.assertEqual(use("ChatGPT", None), "?", "presence unknown is written as unknown")
+        g.LINK.update(ai_tab=True, ai_tab_ts=self.t - 600)
+        self.ops.front, self.ops.idle, self.ages = "Google Chrome", 5, {}
+        self.look()
+        self.assertEqual(self.snap["sample"]["use"], "on", "what the extension said ten minutes ago is not now")
+        self.assertEqual(self.snap["front"], "Google Chrome", "the app in front is read once per look")
+
+    def test_the_sample_carries_use_and_the_trial_condition_and_nothing_private(self):
+        self.cfg["trial"] = {"start": g.slowdown.trial_day(self.t).isoformat(), "days": 8, "stopped": ""}
+        self.look()
+        g.log_sample(self.snap["sample"], self.snap["groups"])
+        row = g.SAMPLES_PATH.read_text().splitlines()[1].split("\t")
+        self.assertEqual(row[11:], ["ai", "baseline"])
+        r = self.menu["slow"]["recent"][-1]
+        self.assertEqual(set(r), {"ts", "si", "de", "level", "free", "limit", "load", "use", "front", "by"})
+
+    # ---- the trigger and the offer
+
+    def test_two_slow_readings_during_ai_work_trigger_and_without_relief_only_measure(self):
+        self.chrome_ready()
+        self.look(); self.look()
+        self.assertEqual(self.kinds(self.look(si=70)), [])
+        lines = self.look(si=70)
+        self.assertEqual(self.kinds(lines), [("trigger", None)])
+        t = lines[0]
+        self.assertEqual((t["relief"], t["front"], t["by"], t["before"]["slow"]), (False, "ChatGPT", ["ChatGPT"], 2))
+        self.assertNotIn("cond", t, "no trial: no condition")
+        self.assertIsNone(self.menu["slow"]["offer"])
+        self.assertEqual([q["id"] for q in g.quick_menu(self.cfg, self.menu, self.t)], ["felt_slow"])
+        self.assertEqual(self.said, [], "measuring says nothing")
+        for _ in range(3):
+            self.assertEqual(self.look(si=70), [], "at most one trigger per cooldown")
+
+    def test_not_during_other_work_or_while_nobody_is_there(self):
+        for front, idle in (("Finder", 5), ("ChatGPT", 900), ("ChatGPT", None)):
+            self.ops.front, self.ops.idle = front, idle
+            self.menu["slow"]["trig"].clear()
+            for _ in range(4):
+                self.assertEqual(self.look(si=70), [], (front, idle))
+
+    def test_with_relief_on_an_offer_appears_and_a_yes_reaches_the_extension(self):
+        self.relief()
+        self.chrome_ready()
+        self.look(si=70)
+        lines = self.look(si=70)
+        self.assertEqual(self.kinds(lines), [("trigger", None), ("relief", "offered")])
+        offer = self.menu["slow"]["offer"]
+        self.assertEqual((offer["state"], offer["n"], offer["idle"]), ("offered", 5, 10))
+        self.assertNotIn("relief", g.LINK, "nothing is asked of Chrome before the owner says yes")
+        self.assertIn("put up to 5 Chrome tabs", self.said[0])
+        quick = g.quick_menu(self.cfg, self.menu, self.t)
+        self.assertEqual([q["id"] for q in quick], ["felt_slow", "relief"])
+        self.assertEqual([(c["id"], c["args"]) for c in quick[1]["children"]],
+                         [("relief_go", {"offer": offer["id"]}), ("relief_no", {"offer": offer["id"]})])
+        with mock.patch.object(g.time, "time", lambda: self.t + 5):
+            self.click("relief_go", offer=offer["id"])
+        self.assertEqual(g.LINK["relief"], {"id": offer["id"], "n": 5, "idle": 10, "until": self.t + 5 + 180})
+        self.assertIn("up to 5 unused tabs", self.menu["last_action"]["text"])
+        self.assertEqual([e["by"] for e in self.events("relief") if e["phase"] == "accepted"], ["click"])
+        self.assertEqual([q["id"] for q in g.quick_menu(self.cfg, self.menu, self.t + 6)], ["felt_slow"])
+        with mock.patch.object(g.time, "time", lambda: self.t + 6):
+            self.click("relief_go", offer=offer["id"])
+        self.assertFalse(self.menu["last_action"]["ok"], "a second click on a used offer does nothing")
+
+    def test_not_now_is_respected_for_an_hour_and_an_unanswered_offer_runs_out(self):
+        self.relief(trigger_cooldown_minutes=1)
+        self.chrome_ready()
+        self.look(si=70); self.look(si=70)
+        offer = self.menu["slow"]["offer"]
+        with mock.patch.object(g.time, "time", lambda: self.t + 5):
+            self.click("relief_no", offer=offer["id"])
+        self.assertNotIn("relief", g.LINK)
+        self.assertIn("will not offer this again for", self.menu["last_action"]["text"])
+        for _ in range(3):
+            self.chrome_ready()
+            lines = self.look(si=70)
+        why = [e["why"] for e in self.events("relief") if e["phase"] == "none-eligible"]
+        self.assertEqual(set(why), {"you said not now"})
+        self.t += 3700
+        self.menu["slow"]["trig"].clear()
+        self.chrome_ready()
+        self.look(si=70)
+        self.chrome_ready()
+        self.assertEqual([k for k in self.kinds(self.look(si=70)) if k[0] != "outcome"],
+                         [("trigger", None), ("relief", "offered")], "an hour later it may offer again")
+        self.t += 11 * 60
+        self.assertIn(("relief", "ignored"), self.kinds(self.look()))
+        self.assertEqual([q["id"] for q in g.quick_menu(self.cfg, self.menu, self.t)], ["felt_slow"])
+
+    def test_nothing_is_offered_when_it_cannot_be_done_safely_and_the_diary_says_why(self):
+        cases = [("Chrome is not running", dict(chrome=False), {}),
+                 ("the Chrome extension is not answering", {}, {"seen": 0.0}),
+                 ("the Chrome extension is older than 0.5.2", {}, {"ext": "0.5.1"}),
+                 ("no tab is idle and safe to put to sleep", {}, {"tabs": {"tabs": 9, "active": 1, "recent": 8}}),
+                 ("a call or a presentation is running", dict(quiet="zoom.us"), {})]
+        for why, look, link in cases:
+            self.relief()
+            self.menu["slow"] = g.slow_new()
+            self.look(si=70, **look)
+            self.chrome_ready()
+            g.LINK.update(link)
+            lines = self.look(si=70, **look)
+            self.assertEqual(self.kinds(lines), [("trigger", None), ("relief", "none-eligible")], why)
+            self.assertEqual(lines[1]["why"], why)
+            self.assertIsNone(self.menu["slow"]["offer"])
+            self.t += 3600
+        self.assertEqual(self.said, [])
+        self.ops.front = "zoom.us"
+        self.ages = {"ChatGPT": 30}                      # an agent job runs while the owner is on a call
+        self.menu["slow"] = g.slow_new()
+        self.look(si=70)
+        self.chrome_ready()
+        self.assertEqual(self.look(si=70)[1]["why"], "a call or a presentation is running")
+
+    def test_observe_mode_and_a_dry_run_measure_and_offer_nothing(self):
+        self.relief()
+        self.cfg["mode"] = "observe"
+        self.chrome_ready()
+        self.look(si=70)
+        self.assertEqual(self.kinds(self.look(si=70)), [("trigger", None)])
+
+    def test_without_asking_only_when_the_owner_chose_that_and_guardian_may_act(self):
+        self.relief(consent="auto")
+        self.cfg["mode"] = "act"
+        self.chrome_ready()
+        self.look(si=70)
+        lines = self.look(si=70)
+        self.assertEqual(self.kinds(lines), [("trigger", None), ("relief", "accepted")])
+        self.assertEqual((lines[1]["by"], g.LINK["relief"]["n"]), ("auto", 5))
+        self.assertEqual(self.said, [], "said afterwards, when something was done")
+        self.cfg["mode"] = "nudge"
+        self.menu["slow"] = g.slow_new()
+        g.LINK.pop("relief")
+        self.t += 3600
+        self.look(si=70)
+        self.chrome_ready()
+        self.assertEqual(self.kinds(self.look(si=70)), [("trigger", None), ("relief", "offered")],
+                         "in nudge mode it still asks")
+
+    def test_the_same_readings_trigger_the_same_with_relief_on_or_off(self):
+        day = g.slowdown.trial_day(self.t)
+        seen = {}
+        for cond, start in (("baseline", day), ("enabled", day - g.timedelta(days=1))):
+            self.cfg["trial"] = {"start": start.isoformat(), "days": 8, "stopped": ""}
+            self.menu["slow"] = g.slow_new()
+            t0, self.t = self.t, self.t
+            out = []
+            for si in (2, 70, 70, 70, 2, 2):
+                self.chrome_ready()
+                out += self.look(si=si)
+            self.t = t0
+            seen[cond] = out
+            self.assertEqual({e.get("cond") for e in out}, {cond})
+        self.assertEqual(self.kinds(seen["baseline"]), [("trigger", None)])
+        self.assertEqual(self.kinds(seen["enabled"]), [("trigger", None), ("relief", "offered")])
+        self.assertEqual(seen["baseline"][0]["before"], seen["enabled"][0]["before"])
+        self.assertFalse(self.cfg["relief"]["enabled"], "the calendar switched it on, not the owner's switch")
+
+    # ---- the follow-up
+
+    def run_relief(self, slept=4, after=2.0, later=2.0):
+        """Trigger, yes, the extension reports, then ten minutes of readings. Returns all diary lines."""
+        self.relief(trigger_cooldown_minutes=60)
+        self.chrome_ready()
+        self.look(si=70)
+        out = self.look(si=70)
+        offer = self.menu["slow"]["offer"]
+        with mock.patch.object(g.time, "time", lambda: self.t + 1):
+            self.click("relief_go", offer=offer["id"])
+        g.LINK["relief_done"] = {"id": offer["id"], "slept": slept, "looked": 30}
+        g.log_event("relief", phase="done", id=offer["id"], slept=slept, looked=30)      # what the status server writes
+        for i in range(22):
+            out += self.look(si=after if i < 8 else later)
+        return out
+
+    def test_an_action_is_followed_for_ten_minutes_and_the_owner_is_asked_once(self):
+        out = self.run_relief()
+        acts = [e for e in out if e["kind"] == "outcome" and e["of"] == "action"]
+        self.assertEqual([(e["stage"], e["action"]) for e in acts],
+                         [("start", "tabs-relief"), ("at2", "tabs-relief"), ("at10", "tabs-relief")])
+        self.assertEqual((acts[0]["n"], acts[0]["before"]["slow"], acts[1]["eased2"]), (4, 2, True))
+        self.assertEqual((acts[2]["eased10"], acts[2]["verdict"]), (True, "lasted"))
+        trig = [e for e in out if e["kind"] == "outcome" and e["of"] == "trigger"]
+        self.assertEqual([(e["stage"], e["eased2"]) for e in trig], [("at2", True), ("at10", True)])
+        self.assertNotIn("relief", g.LINK, "the request is withdrawn once it was answered")
+        self.assertEqual(self.menu["slow"]["outcomes"]["tabs-relief"][-1]["verdict"], "lasted")
+        self.assertEqual(self.menu["slow"]["follows"], [])
+        text = " ".join(g.json.dumps(e) for e in out)
+        for word in ("http", "title", "url", "prompt"):
+            self.assertNotIn(word, text.lower())
+
+    def test_better_same_or_worse_is_one_click_and_worse_holds_the_action_back_for_a_day(self):
+        self.relief(trigger_cooldown_minutes=60)
+        self.chrome_ready()
+        self.look(si=70); self.look(si=70)
+        offer = self.menu["slow"]["offer"]
+        with mock.patch.object(g.time, "time", lambda: self.t + 1):
+            self.click("relief_go", offer=offer["id"])
+        g.log_event("relief", phase="done", id=offer["id"], slept=3, looked=30)
+        g.LINK["relief_done"] = {"id": offer["id"], "slept": 3, "looked": 30}
+        for _ in range(6):
+            self.look()
+        rate = self.menu["slow"]["rate"]
+        self.assertEqual(rate["action"], "tabs-relief")
+        quick = g.quick_menu(self.cfg, self.menu, self.t)
+        self.assertEqual(quick[-1]["label"], "Did putting tabs to sleep help?")
+        self.assertEqual([c["label"] for c in quick[-1]["children"]], ["Better", "Same", "Worse"])
+        with mock.patch.object(g.time, "time", lambda: self.t + 1):
+            self.click("rate", of=rate["id"], value="worse")
+        self.assertIn("holds that back for a day", self.menu["last_action"]["text"])
+        self.assertIsNone(self.menu["slow"]["rate"])
+        self.assertEqual([(e["action"], e["value"]) for e in self.events("rating")], [("tabs-relief", "worse")])
+        self.assertGreater(g.slow_backoff(self.menu["slow"], "tabs-relief", self.t), self.t + 23 * 3600)
+        for _ in range(20):
+            self.look()
+        self.assertEqual(self.menu["slow"]["outcomes"]["tabs-relief"][-1]["rating"], "worse",
+                         "the measured verdict is added to the owner's word, not written over it")
+        self.t += 2 * 3600
+        self.menu["slow"]["trig"].clear()
+        self.chrome_ready()
+        self.look(si=70)
+        self.chrome_ready()
+        lines = self.look(si=70)
+        self.assertEqual(lines[1]["why"], "it did not help the last times, so it is held back")
+        with mock.patch.object(g.time, "time", lambda: self.t):
+            self.assertFalse(self.click("rate", of="t123", value="better"))
+            self.assertFalse(self.click("rate", of=rate["id"], value="splendid"))
+
+    def test_two_actions_in_a_row_with_no_lasting_gain_are_held_back_and_a_restart_remembers(self):
+        self.run_relief(after=70.0, later=70.0)
+        self.assertEqual(self.menu["slow"]["outcomes"]["tabs-relief"][-1]["verdict"], "no-change")
+        self.assertEqual(g.slow_backoff(self.menu["slow"], "tabs-relief", self.t), 0.0, "once is not a pattern")
+        self.t += 2 * 3600
+        self.menu["slow"]["trig"].clear()
+        self.menu["slow"]["offer"] = None
+        g.LINK.pop("relief_done", None)
+        self.run_relief(after=2.0, later=70.0)
+        self.assertEqual(self.menu["slow"]["outcomes"]["tabs-relief"][-1]["verdict"], "relapsed")
+        self.assertGreater(g.slow_backoff(self.menu["slow"], "tabs-relief", self.t), self.t + 5 * 3600)
+        with mock.patch.object(g, "datetime", wraps=g.datetime) as dt:      # the diary's clock is the wall clock
+            dt.now.return_value = g.datetime.now()
+            again = g.slow_new(g.read_events(72))
+        self.assertEqual([o["verdict"] for o in again["outcomes"]["tabs-relief"]], ["no-change", "relapsed"])
+
+    def test_refreshes_trims_and_stepping_aside_are_followed_too_under_their_own_names(self):
+        for _ in range(5):
+            self.look(si=70, step=30)
+        g.log_event("refresh", app="ChatGPT", phase="started", before_mb=7000)
+        self.look(si=70)
+        g.log_event("refresh", app="ChatGPT", phase="done", memory_back_mb=5200, caches_freed_mb=300)
+        g.log_event("trim", app="Claude", closed=4, mb=600)
+        g.log_event("idle_app", app="Xcode", phase="quit", mb=3300)
+        g.log_event("devtools", phase="shutdown")
+        g.log_event("chrome", stepped_aside=6, looked=30)
+        g.log_event("trim", app="Claude", closed=0, mb=0)                # nothing closed: nothing to follow
+        g.log_event("refresh", app="Claude", phase="done", dry_run=True)   # a rehearsal is not an action
+        lines = self.look()
+        starts = [e for e in lines if e["kind"] == "outcome" and e["stage"] == "start"]
+        self.assertEqual([(e["action"], e["key"]) for e in starts],
+                         [("refresh", "ChatGPT"), ("trim", "Claude"), ("quit-app", "Xcode"), ("simulator", "iOS Simulator"),
+                          ("tabs-aside", "Google Chrome")])
+        self.assertEqual((starts[0]["memory_back_mb"], starts[0]["disk_back_mb"]), (5200, 300),
+                         "memory and disk given back are written down as supporting numbers")
+        self.assertGreaterEqual(starts[0]["before"]["slow"], 3, "a refresh is judged against how it was before it began")
+        for _ in range(22):
+            self.look()
+        out = self.menu["slow"]["outcomes"]
+        self.assertEqual(sorted(out), ["quit-app", "refresh:ChatGPT", "simulator", "tabs-aside", "trim"])
+        self.assertEqual({v[-1]["verdict"] for v in out.values()}, {"lasted"})
+
+    def test_what_did_not_help_is_held_back_trims_by_measurement_refreshes_only_on_the_owners_word(self):
+        st = self.menu["slow"]
+        bad = [{"ts": self.t - 3600, "id": "a1", "verdict": "no-change", "rating": None},
+               {"ts": self.t - 1800, "id": "a2", "verdict": "relapsed", "rating": None}]
+        st["outcomes"] = {"trim": list(bad), "refresh:ChatGPT": list(bad), "tabs-aside": list(bad)}
+        self.assertGreater(g.slow_backoff(st, "trim", self.t), self.t)
+        self.assertEqual(g.slow_backoff(st, "refresh:ChatGPT", self.t, by_measure=False), 0.0,
+                         "a refresh mostly runs while nobody is there to feel it: only a rating holds it back")
+        st["outcomes"]["refresh:ChatGPT"][-1]["rating"] = "worse"
+        self.assertGreater(g.slow_backoff(st, "refresh:ChatGPT", self.t, by_measure=False), self.t)
+        self.assertEqual(g.slow_backoff(st, "refresh:Claude", self.t, by_measure=False), 0.0, "per app")
+        self.assertEqual(g.slow_backoff(st, "trim", self.t + 4 * 86400), 0.0, "old outcomes stop counting")
+        self.cfg["mode"] = "act"
+        self.cfg["trim"] = dict(self.cfg["trim"], auto=True)
+        self.menu.update(trim=[{"app": "Claude", "mb": 9000, "n": 12}], helpers={})
+        nothing = {"closed": 0, "mb": 0, "app": "Claude"}
+        # relief off (and a trial's days without): Guardian acts exactly as it did before
+        with mock.patch.object(g, "trim_app", return_value=nothing) as tried:
+            g.auto_trim(self.cfg, self.menu, [], self.t, "slow")
+        self.assertEqual(tried.call_count, 1)
+        self.look()
+        self.assertFalse(g.LINK["hold_aside"])
+        self.assertEqual(g.slow_backoff(st, "trim", self.t, cfg=self.cfg), 0.0)
+        self.relief()
+        with mock.patch.object(g, "trim_app", side_effect=AssertionError("held back: must not be tried")):
+            self.assertEqual(g.auto_trim(self.cfg, self.menu, [], self.t, "slow"), [])
+        self.look()
+        self.assertTrue(g.LINK["hold_aside"], "and Chrome is asked to rest from stepping aside")
+        st["outcomes"]["trim"] = []
+        with mock.patch.object(g, "trim_app", return_value=nothing) as tried:
+            g.auto_trim(self.cfg, self.menu, [], self.t, "slow")
+        self.assertEqual(tried.call_count, 1, "and with nothing against it, it is tried as before")
+
+    # ---- heavy scans wait
+
+    def test_heavy_scans_wait_for_a_quiet_moment_only_with_relief_on_and_never_when_the_disk_is_nearly_full(self):
+        self.look()
+        self.assertFalse(g.scans_wait(self.cfg, self.snap, self.menu, "ledger", self.t), "relief off: as before")
+        self.assertEqual(self.events("defer"), [])
+        self.relief()
+        self.assertTrue(g.scans_wait(self.cfg, self.snap, self.menu, "ledger", self.t))
+        self.assertTrue(g.scans_wait(self.cfg, self.snap, self.menu, "ledger", self.t + 60))
+        self.assertEqual([(e["job"], e["phase"], e["use"]) for e in self.events("defer")], [("ledger", "held", "ai")],
+                         "said once per wait")
+        low = dict(self.snap, sample=dict(self.snap["sample"], disk_free_gb=3.0))
+        self.assertFalse(g.scans_wait(self.cfg, low, self.menu, "free-space", self.t),
+                         "nearly out of disk: the scan is the help")
+        self.ops.front = "Finder"
+        self.look(level=1)
+        calm = dict(self.snap, sample=dict(self.snap["sample"], free_pct=60))
+        self.assertFalse(g.scans_wait(self.cfg, calm, self.menu, "ledger", self.t), "a quiet moment: it runs")
+        self.assertEqual([(e["job"], e["phase"]) for e in self.events("defer")], [("ledger", "held"), ("ledger", "run")])
+        self.ops.front = "ChatGPT"
+        self.look()
+        self.assertTrue(g.scans_wait(self.cfg, self.snap, self.menu, "hygiene", self.t))
+        self.assertFalse(g.scans_wait(self.cfg, self.snap, self.menu, "hygiene", self.t + 13 * 3600),
+                         "never longer than twelve hours")
+        self.relief(defer_scans=False)
+        self.assertFalse(g.scans_wait(self.cfg, self.snap, self.menu, "archive-scan", self.t))
+
+    def test_the_work_folder_census_can_be_told_to_wait(self):
+        class Vols:
+            def volumes(self):
+                return [{"name": "My Passport"}]
+
+            def plan(self, cfg):
+                raise AssertionError("the scan ran")
+        self.cfg["mode"] = "act"
+        snap = {"sample": sample(disk=5), "groups": [], "quiet": ""}
+        bg = g.Background()
+        self.assertIsNone(g.archive_tick(self.cfg, snap, {}, bg, self.t, ops=Vols(), hold=lambda: True))
+        self.assertFalse(bg.busy())
+
+    # ---- the mark
+
+    def test_it_felt_slow_explains_the_minute_before_and_writes_numbers_only(self):
+        for _ in range(3):
+            self.look(si=75)
+        with mock.patch.object(g.time, "time", lambda: self.t + 10), \
+                mock.patch.object(g, "HELPER_STARTED", self.t - 3600):
+            self.click("felt_slow")
+        last = self.menu["last_action"]
+        self.assertEqual((last["action"], last["ok"], last["id"]), ("felt_slow", True, "click-1"))
+        self.assertTrue(last["text"].startswith("Marked. It was this Mac"), last["text"])
+        self.assertEqual(self.said[-1], last["text"])
+        mark = self.events("mark")[-1]
+        self.assertEqual((mark["verdict"], mark["causes"], mark["front"], mark["use"], mark["source"]),
+                         ("local", ["memory"], "ChatGPT", "ai", "menu"))
+        self.assertEqual(set(mark) - {"ts", "host", "kind"},
+                         {"verdict", "causes", "stats", "front", "use", "paused", "source"})
+
+    def test_a_calm_mac_and_a_blind_helper_get_different_answers(self):
+        for _ in range(3):
+            self.look()
+        with mock.patch.object(g.time, "time", lambda: self.t + 10), \
+                mock.patch.object(g, "HELPER_STARTED", self.t - 3600):
+            self.click("felt_slow")
+        self.assertIn("looked calm", self.menu["last_action"]["text"])
+        self.assertIn("network or the service", self.menu["last_action"]["text"])
+        with mock.patch.object(g.time, "time", lambda: self.t + 900), \
+                mock.patch.object(g, "HELPER_STARTED", self.t - 3600):
+            self.click("felt_slow")
+        self.assertIn("more than a minute and a half ago", self.menu["last_action"]["text"])
+        self.menu["slow"]["recent"].clear()              # a helper that has only just started has no readings
+        with mock.patch.object(g.time, "time", lambda: self.t + 10), \
+                mock.patch.object(g, "HELPER_STARTED", self.t - 30):
+            self.click("felt_slow")
+        self.assertIn("Guardian started less than two minutes ago", self.menu["last_action"]["text"])
+        self.assertIn("cannot say", self.menu["last_action"]["text"])
+        self.assertEqual([e["verdict"] for e in self.events("mark")], ["quiet", "unknown", "unknown"],
+                         "not measured is never written down as calm")
+
+    def test_the_mark_is_always_in_the_menu_and_the_state_file_lists_it(self):
+        self.look()
+        state = g.build_state(self.cfg, dict(self.snap, top=[]), self.menu)
+        self.assertEqual(state["quick"][0], {"id": "felt_slow", "label": "It felt slow just now", "args": {},
+                                             "symbol": "tortoise.fill"})
+        self.assertEqual(state["relief"], {"on": False, "trial": "", "consent": "ask"})
+        self.assertEqual(state["use"], "ai")
+
+    # ---- the switch and the trial
+
+    def test_the_switch_and_the_trial_are_in_the_menu(self):
+        with mock.patch.object(g.time, "time", lambda: self.t):
+            self.assertTrue(self.click("set", key="relief", value=True))
+            self.assertTrue(self.click("set", key="relief_consent", value="auto"))
+            self.cfg = g.load_config(g.CONFIG_PATH)
+            self.assertEqual((self.cfg["relief"]["enabled"], self.cfg["relief"]["consent"]), (True, "auto"))
+            extra = {(e["id"], e["args"].get("key") or e["args"].get("state")): e for e in g.menu_extra(self.cfg)}
+            self.assertTrue(extra[("set", "relief")]["checked"] and extra[("set", "relief_consent")]["checked"])
+            self.assertIn("8 days", extra[("trial", "start")]["confirm"])
+            self.assertTrue(self.click("trial", state="start"))
+            self.cfg = g.load_config(g.CONFIG_PATH)
+            day = g.slowdown.trial_day(self.t).isoformat()
+            self.assertEqual(self.cfg["trial"], {"start": day, "days": 8, "stopped": ""})
+            self.assertFalse(g.slowdown.relief_on(self.cfg, self.t), "day 1 is a day without, whatever the switch says")
+            self.assertTrue(g.slowdown.relief_on(self.cfg, self.t + 86400))
+            extra = {(e["id"], e["args"].get("key") or e["args"].get("state")): e for e in g.menu_extra(self.cfg)}
+            self.assertIn("the trial decides: off today", extra[("set", "relief")]["label"])
+            self.assertIn(("trial", "stop"), extra)
+            self.assertEqual(g.quick_menu(self.cfg, self.menu, self.t)[-1]["id"], "rate_day")
+            self.click("rate", of="day", value="some")
+            self.assertEqual([(e["of"], e["value"], e["cond"]) for e in self.events("rating")], [("day", "some", "baseline")])
+            self.assertTrue(self.click("trial", state="stop"))
+            self.cfg = g.load_config(g.CONFIG_PATH)
+            self.assertEqual(self.cfg["trial"], {"start": day, "days": 8, "stopped": day})
+            self.assertTrue(g.slowdown.relief_on(self.cfg, self.t), "stopped: the switch decides again at once")
+            self.assertIn("stopped on " + day, g.trial_report(self.cfg, self.t)["text"])
+            self.assertFalse(self.click("trial", state="sideways"))
+        self.assertEqual([e["phase"] for e in self.events("trial")], ["start", "stop"])
+        self.assertEqual(self.events("trial")[0]["lag"], self.cfg["lag"], "the definition of slow is written down at the start")
+
+    def test_the_status_page_has_the_slow_moments_and_the_trial_with_raw_counts(self):
+        with mock.patch.object(g.time, "time", lambda: self.t):
+            g.trial_start(self.cfg)
+        self.cfg = g.load_config(g.CONFIG_PATH)
+        for _ in range(3):
+            self.look(si=75)
+        with mock.patch.object(g.time, "time", lambda: self.t + 5), mock.patch.object(g, "HELPER_STARTED", self.t - 3600):
+            self.click("felt_slow")
+        g.log_event("overhead", cpu_s=18.0, wall_s=3600, rss_mb=41)
+        text = "\n".join(g.slow_text(self.cfg, self.t + 10))
+        self.assertIn("## Slow moments during AI work, last 7 days", text)
+        self.assertIn("Relief: off (trial: off today)", text)
+        self.assertIn('"It felt slow just now": 1 click: 1 this Mac, 0 this Mac was calm, 0 not measured', text)
+        self.assertIn("Triggers (two slow readings in a row during AI work): 1", text)
+        self.assertIn("Guardian's own cost: 0.5% of one processor core, 41 MB at most", text)
+        self.assertIn("## Slowdown trial (day 1 of 8, today relief is OFF)", text)
+
+    # ---- what Chrome is told and what it may say
+
+    def test_the_extension_may_say_three_more_small_things_and_nothing_else(self):
+        self.assertEqual(g.parse_link_query("v=0.5.2&ai=1"), {"v": "0.5.2", "ai": True})
+        self.assertEqual(g.parse_link_query("v=0.5.2&ai=0&why=tabs.3")["ai"], False)
+        self.assertEqual(g.parse_link_query("v=0.5.2&relief=1800000030&slept=4&looked=31"),
+                         {"v": "0.5.2", "relief": 1800000030, "slept": 4, "looked": 31})
+        for bad in ("v=0.5.2&ai=yes", "v=0.5.2&relief=12&slept=many", "v=0.5.2&relief=x&slept=2", "v=0.5.2&slept=2"):
+            self.assertEqual(g.parse_link_query(bad), {"v": "0.5.2"}, bad)
+        self.assertEqual(g.parse_link_query("v=0.5.2&ai=1&url=https://x"), {}, "an unknown word drops the lot")
+
+    def test_chrome_is_asked_once_only_while_it_is_slow_and_its_answer_is_written_down(self):
+        import urllib.request
+        server = g.start_status_server(0)
+        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+        port = server.server_address[1]
+
+        def ask(q=""):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/status?v=0.5.2{q}", timeout=5) as r:
+                return g.json.loads(r.read())
+        now = g.time.time()
+        g.LINK.update(lag="slow", ts=now, cond="enabled", relief={"id": 77, "n": 5, "idle": 10, "until": now + 180})
+        self.assertEqual(ask("&ai=1")["relief"], {"id": 77, "n": 5, "idle": 10})
+        self.assertTrue(g.LINK["ai_tab"])
+        g.LINK["lag"] = "none"
+        self.assertNotIn("relief", ask("&ai=0"), "it eased by itself: nothing is asked any more")
+        self.assertFalse(g.LINK["ai_tab"])
+        g.LINK["lag"] = "severe"
+        self.assertEqual(ask("&relief=76&slept=9&looked=30")["relief"]["id"], 77, "an answer to some other request is ignored")
+        self.assertNotIn("relief_done", g.LINK)
+        self.assertNotIn("relief", ask("&relief=77&slept=3&looked=30"), "answered: not asked again")
+        self.assertEqual(g.LINK["relief_done"], {"id": 77, "slept": 3, "looked": 30})
+        ask("&relief=77&slept=3&looked=30")
+        done = [e for e in self.events("relief") if e["phase"] == "done"]
+        self.assertEqual([(e["id"], e["slept"], e["cond"]) for e in done], [(77, 3, "enabled")], "written once")
+        self.assertEqual(self.menu["slow"]["tapped"][-1]["phase"], "done", "and the follow-up hears of it")
+        g.LINK.update(relief={"id": 78, "n": 5, "idle": 10, "until": g.time.time() - 1})
+        g.LINK.pop("relief_done")
+        self.assertNotIn("relief", ask(), "a request nobody fetched in three minutes has lapsed")
+        g.LINK["hold_aside"] = True
+        self.assertIs(ask()["hold_aside"], True)
+
+    def test_a_request_chrome_never_answers_lapses_and_is_written_down(self):
+        self.relief(consent="auto")
+        self.cfg["mode"] = "act"
+        self.chrome_ready()
+        self.look(si=70); self.look(si=70)
+        self.assertIn("relief", g.LINK)
+        for _ in range(7):
+            self.look(si=70)
+        self.assertNotIn("relief", g.LINK)
+        self.assertEqual([e["phase"] for e in self.events("relief")], ["accepted", "no-answer"])
+
+    def test_guardians_own_cost_is_written_down_hourly(self):
+        self.look()
+        self.assertEqual(self.events("overhead"), [])
+        self.t += 3601
+        self.look(step=1)
+        cost = self.events("overhead")
+        self.assertEqual(len(cost), 1)
+        self.assertGreaterEqual(cost[0]["cpu_s"], 0)
+        self.assertGreaterEqual(cost[0]["wall_s"], 3600)
 
 
 if __name__ == "__main__":

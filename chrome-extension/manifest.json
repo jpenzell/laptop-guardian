@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Guardian for Chrome",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Puts tabs you are done with to sleep, never one with unsent typing, and steps aside when Guardian says the Mac is struggling.",
   "permissions": [
     "tabs",
