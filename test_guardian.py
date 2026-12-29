@@ -5184,7 +5184,7 @@ class SlowdownWiringTests(unittest.TestCase):
     def chrome_ready(self, ext="0.5.2"):
         g.LINK.update(seen=self.t, ext=ext, tabs={"tabs": 30, "ready": 6, "active": 1})
 
-    def look(self, si=2.0, de=50.0, step=30.0, level=2, disk=100, quiet="", chrome=True):
+    def look(self, si=2.0, de=50.0, step=30.0, level=2, disk=100, quiet="", chrome=True, dry_run=False):
         """One pass of the loop: observe, then tick. Returns the diary lines the tick wrote."""
         self.t += step
         groups = [{"key": "ChatGPT", "rss_mb": 3000, "n": 20}] + ([{"key": "Google Chrome", "rss_mb": 2500, "n": 30}] if chrome else [])
@@ -5194,7 +5194,7 @@ class SlowdownWiringTests(unittest.TestCase):
                 "groups": groups, "procs": [], "quiet": quiet}
         g.slow_observe(self.cfg, snap, self.menu, self.t, ops=self.ops)
         self.snap = snap
-        return g.slow_tick(self.cfg, snap, self.menu, self.t)
+        return g.slow_tick(self.cfg, snap, self.menu, self.t, dry_run=dry_run)
 
     def kinds(self, lines):
         return [(e["kind"], e.get("phase") or e.get("stage")) for e in lines]
@@ -5343,6 +5343,14 @@ class SlowdownWiringTests(unittest.TestCase):
         self.chrome_ready()
         self.look(si=70)
         self.assertEqual(self.kinds(self.look(si=70)), [("trigger", None)])
+        self.assertIsNone(self.menu["slow"]["offer"])
+        self.cfg["mode"] = "act"
+        self.menu["slow"] = g.slow_new()
+        self.chrome_ready()
+        self.look(si=70, dry_run=True)
+        self.assertEqual(self.kinds(self.look(si=70, dry_run=True)), [("trigger", None)])
+        self.assertIsNone(self.menu["slow"]["offer"])
+        self.assertNotIn("relief", g.LINK)
 
     def test_without_asking_only_when_the_owner_chose_that_and_guardian_may_act(self):
         self.relief(consent="auto")
@@ -5394,7 +5402,7 @@ class SlowdownWiringTests(unittest.TestCase):
             self.click("relief_go", offer=offer["id"])
         g.LINK["relief_done"] = {"id": offer["id"], "slept": slept, "looked": 30}
         g.log_event("relief", phase="done", id=offer["id"], slept=slept, looked=30)      # what the status server writes
-        for i in range(22):
+        for i in range(24):
             out += self.look(si=after if i < 8 else later)
         return out
 
@@ -5423,7 +5431,7 @@ class SlowdownWiringTests(unittest.TestCase):
             self.click("relief_go", offer=offer["id"])
         g.log_event("relief", phase="done", id=offer["id"], slept=3, looked=30)
         g.LINK["relief_done"] = {"id": offer["id"], "slept": 3, "looked": 30}
-        for _ in range(6):
+        for _ in range(7):
             self.look()
         rate = self.menu["slow"]["rate"]
         self.assertEqual(rate["action"], "tabs-relief")
@@ -5466,6 +5474,104 @@ class SlowdownWiringTests(unittest.TestCase):
             dt.now.return_value = g.datetime.now()
             again = g.slow_new(g.read_events(72))
         self.assertEqual([o["verdict"] for o in again["outcomes"]["tabs-relief"]], ["no-change", "relapsed"])
+
+    def restarted(self):
+        """What a helper started now would remember, from the diary alone."""
+        return g.slow_new(g.read_events(72), now=self.t)
+
+    def test_a_restart_keeps_what_the_owner_said_the_open_follow_ups_and_a_not_now(self):
+        self.relief(trigger_cooldown_minutes=60)
+        self.chrome_ready()
+        self.look(si=70); self.look(si=70)
+        offer = self.menu["slow"]["offer"]
+        with mock.patch.object(g.time, "time", lambda: self.t + 1):
+            self.click("relief_go", offer=offer["id"])
+        g.log_event("relief", phase="done", id=offer["id"], slept=3, looked=30)
+        g.LINK["relief_done"] = {"id": offer["id"], "slept": 3, "looked": 30}
+        for _ in range(7):
+            self.look()
+        rate = self.menu["slow"]["rate"]
+        # Restarted two minutes in: both follow-ups are still open and are finished afterwards.
+        again = self.restarted()
+        self.assertEqual(sorted((f["kind"], f["at2"] is not None) for f in again["follows"]),
+                         [("action", True), ("trigger", True)])
+        self.assertEqual(again["follows"][-1]["info"]["action"], "tabs-relief")
+        with mock.patch.object(g.time, "time", lambda: self.t + 1):
+            self.click("rate", of=rate["id"], value="worse")
+        # Restarted after "worse" and before the ten-minute line: the word is not lost.
+        again = self.restarted()
+        self.assertEqual([(o["rating"], o["verdict"]) for o in again["outcomes"]["tabs-relief"]], [("worse", None)])
+        self.assertGreater(g.slow_backoff(again, "tabs-relief", self.t), self.t + 23 * 3600)
+        self.menu["slow"] = again
+        g.EVENT_TAPS[:] = [g.slow_tap(again)]
+        for _ in range(18):
+            self.look()
+        self.assertEqual(again["follows"], [], "the follow-ups it took over were finished")
+        done = [(e["of"], e["stage"]) for e in self.events("outcome") if e["stage"] == "at10"]
+        self.assertEqual(sorted(done), [("action", "at10"), ("trigger", "at10")])
+        # Restarted after everything: the word (said before the ten-minute line) still counts.
+        again = self.restarted()
+        self.assertEqual([o["rating"] for o in again["outcomes"]["tabs-relief"]], ["worse"])
+        self.assertIsNotNone(again["outcomes"]["tabs-relief"][0]["verdict"])
+        self.assertGreater(g.slow_backoff(again, "tabs-relief", self.t), self.t + 23 * 3600)
+        self.assertEqual(again["follows"], [])
+
+    def test_a_restart_remembers_not_now(self):
+        self.relief(trigger_cooldown_minutes=5)
+        self.chrome_ready()
+        self.look(si=70); self.look(si=70)
+        with mock.patch.object(g.time, "time", lambda: self.t + 1):
+            self.click("relief_no", offer=self.menu["slow"]["offer"]["id"])
+        again = g.slow_new(g.read_events(72), now=g.time.time(), snooze_s=3600)      # the diary's clock is the wall clock
+        self.assertGreater(again["snooze"], g.time.time() + 3500)
+        self.assertEqual(g.slow_new(g.read_events(72), snooze_s=0)["snooze"] > g.time.time(), False)
+
+    def test_two_actions_in_one_look_are_two_follow_ups_with_their_own_verdicts(self):
+        for _ in range(5):
+            self.look(si=70)
+        g.log_event("trim", app="ChatGPT", closed=3, mb=400)
+        g.log_event("trim", app="Claude", closed=2, mb=200)
+        starts = [e for e in self.look() if e["kind"] == "outcome" and e["stage"] == "start"]
+        self.assertEqual([e["key"] for e in starts], ["ChatGPT", "Claude"])
+        self.assertEqual(len({e["id"] for e in starts}), 2, "one id each")
+        for _ in range(24):
+            self.look()
+        out = self.menu["slow"]["outcomes"]["trim"]
+        self.assertEqual(sorted(o["id"] for o in out), sorted(e["id"] for e in starts))
+        self.assertEqual([o["id"] for o in self.restarted()["outcomes"]["trim"]], [o["id"] for o in out])
+
+    def test_worse_is_only_said_to_hold_an_action_back_when_it_will(self):
+        for _ in range(5):
+            self.look(si=70)
+        g.log_event("idle_app", app="Xcode", phase="quit", mb=3300)
+        self.look()
+        for _ in range(7):
+            self.look()
+        rate = self.menu["slow"]["rate"]
+        self.assertEqual(rate["action"], "quit-app")
+        with mock.patch.object(g.time, "time", lambda: self.t + 1):
+            self.click("rate", of=rate["id"], value="worse")
+        self.assertNotIn("holds that back", self.menu["last_action"]["text"])
+        self.assertIn("in the record", self.menu["last_action"]["text"])
+        self.assertEqual([(e["action"], e["value"]) for e in self.events("rating")], [("quit-app", "worse")])
+
+    def test_a_trial_started_late_in_the_day_begins_at_four_and_the_message_matches_the_days(self):
+        day = g.slowdown.trial_day(self.t)
+        four = g.datetime.combine(day, g.datetime.min.time()).timestamp() + 4 * 3600
+        with mock.patch.object(g, "log_event", lambda *a, **k: None):
+            early = g.trial_start(self.cfg, days=8, now=four + 3 * 3600)
+            self.assertEqual(g.load_config(g.CONFIG_PATH)["trial"]["start"], day.isoformat())
+            self.assertIn("off on days 1, 4, 5, 8 and on on days 2, 3, 6, 7", early)
+            late = g.trial_start(self.cfg, days=4, now=four + 21 * 3600)
+            night = g.trial_start(self.cfg, days=4, now=four + 86400 - 3 * 3600 + 86400 * 0)
+        tomorrow = (day + g.timedelta(days=1)).isoformat()
+        self.assertEqual(g.load_config(g.CONFIG_PATH)["trial"], {"start": tomorrow, "days": 4, "stopped": ""})
+        self.assertIn("too little of today is left", late)
+        self.assertIn("off on days 1, 4 and on on days 2, 3;", late)
+        self.assertEqual(late, night)
+        cfg = g.load_config(g.CONFIG_PATH)
+        self.assertIsNone(g.slowdown.trial_condition(cfg["trial"], four + 21 * 3600), "not running yet tonight")
+        self.assertEqual(g.slowdown.trial_condition(cfg["trial"], four + 86400 + 60), "baseline")
 
     def test_refreshes_trims_and_stepping_aside_are_followed_too_under_their_own_names(self):
         for _ in range(5):
@@ -5547,9 +5653,25 @@ class SlowdownWiringTests(unittest.TestCase):
         self.assertEqual([(e["job"], e["phase"]) for e in self.events("defer")], [("ledger", "held"), ("ledger", "run")])
         self.ops.front = "ChatGPT"
         self.look()
-        self.assertTrue(g.scans_wait(self.cfg, self.snap, self.menu, "hygiene", self.t))
-        self.assertFalse(g.scans_wait(self.cfg, self.snap, self.menu, "hygiene", self.t + 13 * 3600),
-                         "never longer than twelve hours")
+        # Asked at every look while it is due, as the loop does: never longer than twelve hours.
+        waits = [g.scans_wait(self.cfg, self.snap, self.menu, "free-space", self.t + m * 60) for m in range(0, 14 * 60, 10)]
+        self.assertEqual(waits.index(False), 72, "let through at twelve hours")
+        self.assertFalse(any(waits[72:]), "and it stays let through until it has run, however busy the owner is")
+        runs = [e for e in self.events("defer") if e["job"] == "free-space"]
+        self.assertEqual([(e["phase"], e.get("waited_min")) for e in runs], [("held", None), ("run", 720)], "said once")
+        # The daily tidy-up is only due in its own hour. Held through that hour, it is not asked
+        # about again until tomorrow: then it does not wait a second day, and nothing claims it
+        # "waited" a day and ran when it did not.
+        day = self.t + 20 * 3600
+        self.assertTrue(g.scans_wait(self.cfg, self.snap, self.menu, "hygiene", day))
+        for m in range(1, 60):
+            self.assertTrue(g.scans_wait(self.cfg, self.snap, self.menu, "hygiene", day + m * 60))
+        self.assertFalse(g.scans_wait(self.cfg, self.snap, self.menu, "hygiene", day + 86400))
+        self.assertFalse(g.scans_wait(self.cfg, self.snap, self.menu, "hygiene", day + 86430))
+        hyg = [e for e in self.events("defer") if e["job"] == "hygiene"]
+        self.assertEqual([e["phase"] for e in hyg], ["held", "run"])
+        self.assertEqual(hyg[1]["why"], "it waited last time and its time passed")
+        self.assertTrue(g.scans_wait(self.cfg, self.snap, self.menu, "hygiene", day + 2 * 86400), "the day after is a new wait")
         self.relief(defer_scans=False)
         self.assertFalse(g.scans_wait(self.cfg, self.snap, self.menu, "archive-scan", self.t))
 

@@ -14,13 +14,14 @@ The same Mac, the same Guardian, the same settings. The only thing that changes 
 | Measuring, "It felt slow just now", follow-ups | yes | yes |
 | Refreshes, trims, stepping aside (what Guardian already did) | as today | as today |
 | Offer to sleep a few unused Chrome tabs when it is slow during AI work | no | yes |
-| Heavy disk scans wait for a quiet moment | no | yes |
+| Heavy disk scans wait for a quiet moment (12 hours at most; the daily tidy-up one day at most) | no | yes |
 | Hold back an action that did not help the last times | no | yes |
 
 ## The schedule
 
 `guardian trial start` (or **This Mac's Guardian → Start the 8-day slowdown trial…**) runs
-eight days from today: off, on, on, off, off, on, on, off. Every two days are a pair, and which
+eight days from today (from 4 am tomorrow when fewer than eight hours of today are left): off,
+on, on, off, off, on, on, off. Every two days are a pair, and which
 condition comes first alternates, so "the second day" and "relief on" are never the same
 thing. A trial day runs from 4 am to 4 am, so a late night stays with its day. During the
 trial the calendar decides; the switch in the menu is ignored and comes back afterwards.
@@ -39,7 +40,8 @@ trial the calendar decides; the switch in the menu is ignored and comes back aft
 - **How typing and switching felt.** One click a day: smooth, a few stalls, often slow.
 - **Triggers.** Two slow readings in a row during AI work, at most one per 15 minutes. A
   trigger is counted the same way on days with and without relief, and each one is followed:
-  was it calm about two minutes later, and still calm at ten? That holds when an offer was
+  was it calm about two minutes later (the third, fourth and fifth reading after it), and
+  still calm at ten? That holds when an offer was
   declined, ignored, or there was nothing safe to do; those are kept, not dropped.
 - **Supporting numbers.** Offers made, taken and declined; tabs put to sleep; scans held back;
   memory and disk given back by an action; and Guardian's own processor time. None of these

@@ -124,26 +124,40 @@ class TriggerTests(unittest.TestCase):
             self.assertFalse(sd.trigger_step(st, rd(60, si=60), LAG), breaker)
             self.assertTrue(sd.trigger_step(st, rd(90, si=60), LAG))
 
-    def test_the_same_readings_trigger_the_same_way_whatever_relief_says(self):
+    def test_the_trigger_is_decided_by_the_readings_alone(self):
+        """Relief, the trial and the settings are not among what it is given, so they cannot move
+        it. (That the helper calls it the same way in both conditions is in test_guardian.)"""
+        import inspect
+        self.assertEqual(list(inspect.signature(sd.trigger_step).parameters),
+                         ["state", "r", "lagcfg", "need", "cooldown_s"])
         rows = series(0, 3, si=70) + series(90, 30) + series(990, 3, si=70)
-        fired = lambda: [r["ts"] - T0 for st in [{}] for r in rows if sd.trigger_step(st, r, LAG)]     # noqa: E731
-        self.assertEqual(fired(), fired())
-        self.assertEqual(fired(), [30, 1020])
+        self.assertEqual([r["ts"] - T0 for st in [{}] for r in rows if sd.trigger_step(st, r, LAG)], [30, 1020])
+
+    def test_a_second_more_or_less_in_the_loop_does_not_move_a_reading_across_a_window_edge(self):
+        """Readings really come every 30 to 31 seconds; the windows' edges sit between them."""
+        for period in (30.0, 30.4, 31.0):
+            rows = [rd(round(i * period, 1), si=70 if i <= 2 else 2.0) for i in range(-4, 24)]
+            f = sd.follow_new("trigger", T0, rows, LAG)
+            sd.follow_step(f, rows, T0 + 200, LAG)
+            sd.follow_step(f, rows, T0 + 700, LAG)
+            self.assertEqual((f["at2"]["valid"], f["at2"]["slow"]), (3, 0), period)     # the 3rd, 4th and 5th after
+            self.assertEqual(f["at10"]["valid"], 4, period)
+            self.assertEqual(sd.follow_verdict(f), "lasted", period)
 
 
 class FollowTests(unittest.TestCase):
     def follow(self, at2_si, at10_si, before_si=70.0, kind="trigger"):
         rows = (series(-120, 4, si=before_si) + [rd(0, si=before_si)] + series(30, 5, si=at2_si)
-                + series(180, 11, si=2.0) + series(520, 4, si=at10_si))
+                + series(180, 12, si=2.0) + series(540, 4, si=at10_si))
         f = sd.follow_new(kind, T0, rows, LAG, action="tabs-relief")
-        stages = [sd.follow_step(f, rows, T0 + t, LAG) for t in (60, 149, 150, 151, 400, 629, 630, 700)]
+        stages = [sd.follow_step(f, rows, T0 + t, LAG) for t in (60, 164, 165, 166, 400, 644, 645, 700)]
         return f, stages
 
     def test_stages_are_filled_once_each_when_their_time_comes(self):
         f, stages = self.follow(2.0, 2.0)
         self.assertEqual(stages, [None, None, "at2", None, None, None, "at10", None])
         self.assertEqual(f["before"]["slow"], 4)
-        self.assertEqual((f["at2"]["valid"], f["at2"]["slow"]), (3, 0), "the readings 60 to 150 s after")
+        self.assertEqual((f["at2"]["valid"], f["at2"]["slow"]), (3, 0), "the readings 90, 120 and 150 s after")
         self.assertEqual((f["at10"]["valid"], f["at10"]["slow"]), (4, 0))
         self.assertEqual(f["id"], f"t{int(T0)}")
 

@@ -4719,27 +4719,56 @@ def outcome_key(action: str, key: str = "") -> str:
     return f"refresh:{key}" if action == "refresh" else (action or "?")
 
 
-def slow_new(events=None) -> dict:
+def slow_new(events=None, now: float = None, snooze_s: float = 3600.0) -> dict:
     """The watch loop's short memory: the last hour of readings, open follow-ups, the offer on the
-    shield, and how each kind of action went lately (rebuilt from the diary after a restart, so a
-    back-off is not forgotten)."""
+    shield, and how each kind of action went lately. After a restart it is rebuilt from the diary:
+    what the owner said about an action (said at two minutes, so before its ten-minute line),
+    follow-ups that were still open, and a "not now"."""
     st = {"recent": deque(maxlen=120), "trig": {}, "follows": [], "tapped": deque(maxlen=60), "offer": None,
           "outcomes": {}, "rate": None, "held": {}, "ohead": None, "starts": {}, "snooze": 0.0,
           "day_note": None, "ai_s": {}}
-    by_id = {}
+    now = now or time.time()
+    seen = {}                  # follow-up id -> what the diary says about it, in whatever order it was written
     for e in events or []:
         try:
             ts = datetime.fromisoformat(e["ts"]).timestamp()
         except (KeyError, TypeError, ValueError):
             continue
-        if e.get("kind") == "outcome" and e.get("of") == "action" and e.get("stage") == "at10":
-            o = {"ts": ts, "id": e.get("id"), "verdict": e.get("verdict"), "rating": None}
-            st["outcomes"].setdefault(outcome_key(e.get("action"), e.get("key")), []).append(o)
-            by_id[e.get("id")] = o
-        elif e.get("kind") == "rating" and e.get("id") in by_id:
-            by_id[e["id"]]["rating"] = e.get("value")
-        elif e.get("kind") == "trigger":
+        kind, fid = e.get("kind"), e.get("id")
+        if kind == "trigger":
             st["trig"]["last"] = max(st["trig"].get("last", 0.0), ts)
+            seen.setdefault(fid, {}).update(kind="trigger", t0=e.get("t0") or ts, before=e.get("before"))
+        elif kind == "outcome" and isinstance(fid, str):
+            rec = seen.setdefault(fid, {})
+            rec.setdefault("kind", e.get("of"))
+            rec.setdefault("t0", e.get("t0") or ts)
+            if e.get("stage") == "start":
+                rec.update(t0=e.get("t0") or ts, before=e.get("before"),
+                           info={k: v for k, v in e.items()
+                                 if k in ("action", "key", "n", "memory_back_mb", "disk_back_mb")})
+            elif e.get("stage") == "at2":
+                rec["at2"] = e.get("at2") or {"n": 0, "valid": 0, "slow": 0, "severe": 0}
+            elif e.get("stage") == "at10":
+                rec.update(done=True, verdict=e.get("verdict"))
+            if e.get("action"):
+                rec.setdefault("info", {}).update(action=e["action"], key=e.get("key"))
+        elif kind == "rating" and e.get("of") == "action" and isinstance(fid, str):
+            rec = seen.setdefault(fid, {})
+            rec.update(kind="action", rating=e.get("value"))
+            rec.setdefault("t0", ts)
+            rec.setdefault("info", {}).update(action=e.get("action"), key=e.get("key"))
+        elif kind == "relief" and e.get("phase") == "declined":
+            st["snooze"] = max(st["snooze"], ts + snooze_s)
+    for fid, rec in sorted(seen.items(), key=lambda kv: kv[1].get("t0") or 0.0):
+        if not fid or not rec.get("t0"):
+            continue
+        info = rec.get("info") or {}
+        if rec.get("kind") == "action" and info.get("action") and (rec.get("done") or rec.get("rating")):
+            st["outcomes"].setdefault(outcome_key(info["action"], info.get("key")), []).append(
+                {"ts": rec["t0"], "id": fid, "verdict": rec.get("verdict"), "rating": rec.get("rating")})
+        if not rec.get("done") and "before" in rec and now - rec["t0"] < slowdown.AT10[1] + 300:
+            st["follows"].append({"id": fid, "kind": rec["kind"], "t0": rec["t0"], "before": rec["before"],
+                                  "at2": rec.get("at2"), "at10": None, "info": info})
     return st
 
 
@@ -4818,16 +4847,40 @@ def scans_wait(cfg: dict, snap: dict, menu: dict, job: str, now: float) -> bool:
     busy = use == "ai" or (use in ("on", "?") and under_pressure(snap["sample"], cfg))
     cond = slowdown.trial_condition(cfg.get("trial") or {}, now)
     tag = {"cond": cond} if cond else {}
-    wait = (busy and rcfg.get("defer_scans", True) and slowdown.relief_on(cfg, now)
-            and not disk_emergency(snap["sample"], cfg)
-            and now - held.get(job, now) < float(rcfg.get("defer_max_hours", 12)) * 3600)
-    if wait:
-        if job not in held:
-            held[job] = now
+    h = held.get(job)
+    lapsed = st.setdefault("lapsed", {})
+    if h and now - h["last"] > 1800:          # not asked about for half an hour: it ran, or its hour passed
+        held.pop(job)
+        if not h.get("released"):             # (the daily tidy-up is only due in its own hour)
+            lapsed[job] = h["since"]
+        h = None
+    want = (busy and rcfg.get("defer_scans", True) and slowdown.relief_on(cfg, now)
+            and not disk_emergency(snap["sample"], cfg))
+    if want and h is None and now - lapsed.get(job, 0.0) < 36 * 3600:
+        # Its time came and went while it waited. It does not wait a second time running.
+        h = held[job] = {"since": lapsed.pop(job), "last": now, "released": True}
+        log_event("defer", job=job, phase="run", waited_min=round((now - h["since"]) / 60),
+                  why="it waited last time and its time passed", **tag)
+        return False
+    if not want:
+        lapsed.pop(job, None)
+    over = bool(h) and (h.get("released") or now - h["since"] >= float(rcfg.get("defer_max_hours", 12)) * 3600)
+    if want and not over:
+        if h is None:
+            held[job] = {"since": now, "last": now}
             log_event("defer", job=job, phase="held", use=use, **tag)
+        else:
+            h["last"] = now
         return True
-    if job in held:
-        log_event("defer", job=job, phase="run", waited_min=round((now - held.pop(job)) / 60), **tag)
+    if h:
+        h["last"] = now
+        if not h.get("released"):
+            log_event("defer", job=job, phase="run", waited_min=round((now - h["since"]) / 60),
+                      **({"why": "waited as long as it may"} if want else {}), **tag)
+        if want:
+            h["released"] = True      # free to run from now on, until it has (its caller may have other conditions)
+        else:
+            held.pop(job)
     return False
 
 
@@ -4907,8 +4960,16 @@ def slow_note_action(st: dict, e: dict, recent: list, lagcfg: dict, now: float):
     if not act:
         return None
     before = st["starts"].pop(key, None) if act == "refresh" else None
-    f = slowdown.follow_new("action", now, recent, lagcfg, before=before, action=act, key=key,
+    # From the latest reading's own time, like a trigger: then the windows fall on the same
+    # readings whatever the loop's fraction of a second was.
+    t0 = recent[-1]["ts"] if recent and 0 <= now - recent[-1]["ts"] <= 90 else now
+    f = slowdown.follow_new("action", t0, recent, lagcfg, before=before, action=act, key=key,
                             **{k: v for k, v in info.items() if v is not None})
+    taken = {x["id"] for x in st["follows"]} | {o.get("id") for v in st["outcomes"].values() for o in v}
+    n, base = 1, f["id"]
+    while f["id"] in taken:           # two actions in one look (helpers of two apps trimmed) are two follow-ups
+        n += 1
+        f["id"] = f"{base}-{n}"
     st["follows"].append(f)
     return f
 
@@ -4931,8 +4992,8 @@ def slow_tick(cfg: dict, snap: dict, menu: dict, now: float, dry_run: bool = Fal
     while st["tapped"]:
         f = slow_note_action(st, st["tapped"].popleft(), recent, lagcfg, now)
         if f:
-            log("outcome", of="action", stage="start", id=f["id"], action=f["info"]["action"], key=f["info"].get("key"),
-                before=f["before"], **{k: v for k, v in f["info"].items() if k not in ("action", "key")})
+            log("outcome", of="action", stage="start", id=f["id"], t0=round(f["t0"], 1), action=f["info"]["action"],
+                key=f["info"].get("key"), before=f["before"], **{k: v for k, v in f["info"].items() if k not in ("action", "key")})
     # ---- the trigger: two slow readings in a row during AI work, relief on or off
     r = recent[-1] if recent else None
     on = slowdown.relief_on(cfg, now)
@@ -4941,7 +5002,7 @@ def slow_tick(cfg: dict, snap: dict, menu: dict, now: float, dry_run: bool = Fal
             float(rcfg.get("trigger_cooldown_minutes", 15)) * 60):
         f = slowdown.follow_new("trigger", r["ts"], recent, lagcfg)
         st["follows"].append(f)
-        log("trigger", id=f["id"], before=f["before"], front=r.get("front"), relief=on,
+        log("trigger", id=f["id"], t0=round(f["t0"], 1), before=f["before"], front=r.get("front"), relief=on,
             by=[b["key"] for b in r.get("by") or [] if b.get("key")])
         if on and not dry_run and cfg["mode"] != "observe":
             relief_consider(cfg, snap, menu, st, f, now, log)
@@ -5184,12 +5245,23 @@ def trial_start(cfg: dict, days=8, now: float = None) -> str:
     now = now or time.time()
     days = max(4, min(int(days or 8), 28))
     days -= days % 2                       # whole pairs only
-    start = slowdown.trial_day(now).isoformat()
+    day = slowdown.trial_day(now)
+    ends = datetime.combine(day + timedelta(days=1), datetime.min.time()) + timedelta(hours=slowdown.FLIP_HOUR)
+    late = (ends - datetime.fromtimestamp(now)).total_seconds() < 8 * 3600
+    if late:                               # less than eight hours of this day left: day 1 would be a stub
+        day += timedelta(days=1)
+    start = day.isoformat()
     apply_config_change({"trial": {"start": start, "days": days, "stopped": ""}}, f"trial: {days} days from {start}")
     log_event("trial", phase="start", start=start, days=days, lag=cfg["lag"],
               relief={k: v for k, v in (cfg.get("relief") or {}).items() if k != "call_apps"})
-    return (f"The slowdown trial runs {days} days from today ({start}). Relief is off on days 1, 4, 5, 8 and on "
-            "on days 2, 3, 6, 7; a trial day runs from 4 am to 4 am.")
+    off = [str(i + 1) for i in range(days) if slowdown.trial_condition({"start": start, "days": days},
+           (datetime.combine(day + timedelta(days=i), datetime.min.time()) + timedelta(hours=12)).timestamp())
+           == "baseline"]
+    on = [str(i + 1) for i in range(days) if str(i + 1) not in off]
+    return (f"The slowdown trial runs {days} days from "
+            + (f"4 am ({start}; too little of today is left to count)" if late else f"today ({start})")
+            + f". Relief is off on days {', '.join(off)} and on on days {', '.join(on)}; a trial day runs "
+              "from 4 am to 4 am.")
 
 
 def trial_stop(cfg: dict) -> str:
@@ -5815,8 +5887,11 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
             o["rating"] = value
             log_event("rating", of="action", id=of, action=rate["action"], key=rate.get("key"), value=value, **tag)
             st["rate"] = None
+            holds = rate["action"] in ("tabs-relief", "trim", "tabs-aside", "refresh") and slowdown.relief_on(cfg, now)
             say({"better": "Good to know: noted.", "same": "Noted: no difference.",
-                 "worse": "Noted. Guardian holds that back for a day."}[value])
+                 "worse": "Noted. Guardian holds that back for a day." if holds else
+                          "Noted: it made things worse. That is in the record; Guardian only holds an action back "
+                          "by itself while relief is on."}[value])
         else:
             say("That question has run out.", ok=False)
             return False
@@ -6547,7 +6622,8 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
             "archive_state": archive_state, "refresh_state": refresh_state, "access": access,
             "helpers": {}, "helper_cwd": {}, "trim": [], "threads": None, "early": None, "last_auto_trim": 0.0}
     try:          # follow-ups and back-offs pick up where the diary left them
-        menu["slow"] = slow_new(read_events(72))
+        menu["slow"] = slow_new(read_events(72), snooze_s=float(
+            (cfg.get("relief") or {}).get("decline_snooze_minutes", 60)) * 60)
     except Exception as e:
         log_event("error", error=repr(e), job="slow-start")
         menu["slow"] = slow_new()

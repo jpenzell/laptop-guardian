@@ -61,7 +61,7 @@ const chrome = spawn(chromePath, [
   `--disable-extensions-except=${here}`, "--no-first-run", "--no-default-browser-check",
   "--disable-background-networking", "--no-sandbox", "--window-size=900,600", "about:blank",
 ], { stdio: ["ignore", "ignore", "ignore"] });
-const cleanup = () => { try { chrome.kill("SIGKILL"); } catch {} server.close(); fs.rmSync(userDir, { recursive: true, force: true }); };
+const cleanup = () => { try { chrome.kill("SIGKILL"); } catch {} server.close(); fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); };
 process.on("exit", cleanup);
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));

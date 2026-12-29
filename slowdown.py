@@ -24,10 +24,13 @@ from datetime import date, datetime, timedelta
 LAG = {"none": 0, "slow": 1, "severe": 2}
 
 # Windows, in seconds after the trigger or the action. A reading's rates are measured over about
-# the minute before it, so "two minutes later" starts one minute in.
+# the minute before it, so "two minutes later" starts a good minute in. Follow-ups start at a
+# reading's own time and readings come about every 30 seconds, so the edges sit between
+# readings (75 is between the second and the third), not on one: a second more or less in the
+# loop must not decide whether a reading counts.
 BEFORE_S = 120
-AT2 = (60, 150)
-AT10 = (510, 630)
+AT2 = (75, 165)
+AT10 = (525, 645)
 MARK_WINDOW_S = 90          # the readings that describe "the minute before the click"
 
 USES = ("ai", "on", "away", "?")
@@ -199,7 +202,7 @@ def trigger_step(state: dict, r: dict, lagcfg: dict, need: int = 2, cooldown_s: 
 def follow_new(kind: str, t0: float, readings, lagcfg: dict, before: dict = None, **info) -> dict:
     """Start watching what happens after a trigger or an action at t0. `before` may be handed in
     when the action itself took minutes (a refresh): the before is from before it started."""
-    return {"id": f"{kind[:1]}{int(t0)}", "kind": kind, "t0": t0,
+    return {"id": f"{kind[:1]}{int(t0)}", "kind": kind, "t0": t0,      # the caller makes the id unique if need be
             "before": before if before is not None else window_stats(readings, t0 - BEFORE_S, t0, lagcfg),
             "at2": None, "at10": None, "info": dict(info)}
 

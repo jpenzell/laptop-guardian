@@ -19,7 +19,8 @@ For an 8 GB Mac where an AI task, a browser and typing all want the same memory.
 - **Relief around AI work, off unless you turn it on** (`relief`; This Mac's Guardian → "Ease
   the Mac around my AI work"). Heavy disk scans (the disk census, the daily tidy-up, the
   work-folder scan, the "Free up disk space" measurement) wait for a quiet moment, at most 12
-  hours and never when the disk is nearly full. When two readings in a row are slow during AI
+  hours (the daily tidy-up, which has its own hour, at most one day) and never when the disk
+  is nearly full. When two readings in a row are slow during AI
   work, Guardian may offer one thing: up to five Chrome tabs unused for ten minutes go to
   sleep. Yes or no on the shield, or without asking if you choose that (act mode only).
 - **Extension 0.5.2 decides which tabs, and looks twice.** Never the tab in front, a draft, a
@@ -29,7 +30,8 @@ For an 8 GB Mac where an AI task, a browser and typing all want the same memory.
   Guardian whether the tab in front is an AI conversation as yes or no, never which.
 - **Did it help?** Every refresh, trim, quit, simulator shutdown, step-aside and relief is
   followed: how slow it was before, about two minutes after, and whether that lasted to ten
-  minutes. The menu asks "Did … help?" (better, same, worse) when it had been slow. With
+  minutes; a restart of the helper keeps open follow-ups and what you said. The menu asks
+  "Did … help?" (better, same, worse) when it had been slow. With
   relief on, two actions in a row with no lasting gain are held back for six hours, three or
   one "worse" for a day. Memory and disk given back are written down as supporting numbers.
 - **A trial that can be read afterwards** (`guardian trial start | stop | status | report`, and

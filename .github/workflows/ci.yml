@@ -82,6 +82,7 @@ jobs:
           "$APP/Contents/MacOS/Guardian" --menu | grep -c "It felt slow just now"
           /usr/bin/python3 "$CODE/guardian.py" slow | tee /tmp/slow.txt
           grep -c "Marked" /tmp/slow.txt
+          for i in $(seq 1 20); do grep -q '"kind": "mark"' "$HOME/Library/Logs/guardian/events.jsonl" && break; sleep 2; done
           grep -c '"kind": "mark"' "$HOME/Library/Logs/guardian/events.jsonl"
           /usr/bin/python3 "$CODE/guardian.py" trial status
           /usr/bin/python3 "$CODE/guardian.py" doctor || true

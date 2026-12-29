@@ -1139,8 +1139,12 @@ test("the tab in front is an AI conversation: said as yes or no, and only to a G
   assert(/&ai=0&/.test(c.state.asked[c.state.asked.length - 1]), "no");
   eq(c.state.asked.filter(u => /chatgpt|secret|news|example/.test(u.split("?")[1])).length, 0, "which site, which thread: never");
   c.state.guardian = { v: 1, lag: "none" };          // Guardian was rolled back to an older version
-  await boot(c).pulse(); await boot(c).pulse();
-  assert(!/ai=/.test(c.state.asked[c.state.asked.length - 1]), "and the word stops");
+  const before = c.state.asked.length;
+  await boot(c).pulse();
+  const asks = c.state.asked.slice(before);
+  eq(asks.map(u => /ai=/.test(u)), [true, false], "the question the older one dropped is asked again at once, without the word");
+  await boot(c).pulse();
+  eq(c.state.asked.slice(before).filter(u => /ai=/.test(u)).length, 1, "and the word stops");
 });
 
 test("step aside: Guardian measured that it did not help and asks for a rest: Chrome does not step aside", async () => {

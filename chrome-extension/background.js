@@ -351,6 +351,9 @@ async function pulse(overrides = {}) {
   }
   const speaks = status && Number.isInteger(status.v) ? status.v : 0;
   if (status && speaks !== guardianSpeaks) await chrome.storage.session.set({ guardianSpeaks: speaks });
+  // Guardian was put back to an older version since the last question: it dropped this one over
+  // the word it does not know. Ask again without it, so it still hears which copy is running.
+  if (status && more && speaks < 2) await askGuardian(settings, why);
   const slow = !!status && (status.lag === "slow" || status.lag === "severe");
   // A relief request: carried out once (its number is remembered), only while it is still slow,
   // and answered with two counts even when nothing was safe to sleep.
