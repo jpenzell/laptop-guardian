@@ -1657,6 +1657,26 @@ class ArchiveTests(unittest.TestCase):
         self.assertTrue(g.os.access(picked, g.os.X_OK))
         self.assertIn(f"<string>{picked}</string>", g.plist_text(g.Path("/x/guardian.py"), self.cfg, picked))
 
+    def test_a_reinstall_keeps_the_program_that_holds_the_folder_permissions(self):
+        # 2026-12-28: a reinstall on a Mac whose developer folder pointed at Xcode started the
+        # helper as Xcode's Python, a program allowed nothing: Documents, Downloads, Desktop and
+        # the drive were all refused until the old program was put back by hand
+        import tempfile
+        real = g.real_program(g.sys.executable)
+        d = g.Path(tempfile.mkdtemp())
+        plist = d / "local.guardian.plist"
+        self.assertIsNone(g.installed_python(plist), "no install yet")
+        plist.write_text(g.plist_text(g.Path("/x/guardian.py"), self.cfg, real))
+        self.assertEqual(g.installed_python(plist), real, "the working program is kept")
+        plist.write_text(g.plist_text(g.Path("/x/guardian.py"), self.cfg, "/nonexistent/Python"))
+        self.assertIsNone(g.installed_python(plist), "gone: choose afresh")
+        plist.write_text("<plist></plist>")
+        self.assertIsNone(g.installed_python(plist))
+        stub = "/usr/bin/python3"
+        if g.IS_MAC and g.os.access(stub, g.os.X_OK) and g.real_program(stub) != stub:
+            plist.write_text(g.plist_text(g.Path("/x/guardian.py"), self.cfg, stub))
+            self.assertIsNone(g.installed_python(plist), "a launcher stub never held the permission")
+
     def test_an_archive_with_one_home_is_flagged_until_it_has_two(self):
         # the first real Mac: three work folders moved to one USB drive and removed from the Mac
         import archive

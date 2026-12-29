@@ -7667,6 +7667,33 @@ def pick_python() -> str:
     return choice
 
 
+def installed_python(plist: Path = None):
+    """The interpreter the installed helper is started as, when it still works. macOS ties the
+    helper's folder permissions to that exact program, so a reinstall must keep it: on a Mac
+    where the developer folder now points at Xcode, Apple's python3 resolves to Xcode's copy,
+    a different program that has been allowed nothing, and the helper silently loses Documents,
+    Downloads, Desktop and the drive. None when there is no install, the program is gone or too
+    old, or it is a launcher stub (which never held the permission in the first place)."""
+    try:
+        m = re.search(r"<key>ProgramArguments</key>\s*<array>\s*<string>([^<]+)</string>",
+                      (plist or PLIST_PATH).read_text())
+    except OSError:
+        return None
+    if not m:
+        return None
+    python = m.group(1).replace("&amp;", "&")
+    if not (python.startswith("/") and os.access(python, os.X_OK)):
+        return None
+    try:
+        r = subprocess.run([python, "-c", "import sys; print(sys.version_info >= (3, 9))"],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode != 0 or r.stdout.strip() != "True":
+            return None
+    except Exception:
+        return None
+    return python if real_program(python) == python else None
+
+
 def plist_text(script: Path, cfg: dict, python: str = None) -> str:
     python = python or pick_python()
     path_env = ":".join([str(HOME / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin",
@@ -7715,7 +7742,7 @@ def install(cfg: dict, script: Path) -> bool:
         CONFIG_PATH.write_text(json.dumps({"mode": cfg["mode"]}, indent=2) + "\n")
         print(f"wrote {CONFIG_PATH} (mode={cfg['mode']}); every other key falls back to defaults")
     PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
-    python = pick_python()
+    python = installed_python() or pick_python()
     PLIST_PATH.write_text(plist_text(script.resolve(), cfg, python))
     print(f"agent will run {python} {script.resolve()} watch")
     sh(["launchctl", "bootout", launchctl_domain(), str(PLIST_PATH)])

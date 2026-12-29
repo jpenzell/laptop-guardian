@@ -28,6 +28,11 @@ over its own limit, and the disk reached 3.2 GB free and then ran out.
   only, which is when the space comes back, and says so. The move needs room for the copy
   first. Restore works as before. Only the Dropbox folder macOS manages
   (`~/Library/CloudStorage`) qualifies; iCloud Drive is not offered yet. `archive.cloud`.
+- **A reinstall keeps the program that holds the folder permissions.** On a Mac whose developer
+  folder points at Xcode, `install` (and so `update` from Terminal) started the helper as
+  Xcode's Python, which macOS has allowed nothing, and Documents, Downloads, Desktop and the
+  drive went unreadable without a word. The interpreter of the existing install is now kept
+  while it still works.
 - **A watched work folder is no longer offered whole.** `~/Documents/Codex` (16.6 GB, changed
   that day) was the first row; only its unused sub-folders are rows now.
 - **`guardian status` counts agent sessions** and the helper programs each one started.
