@@ -860,13 +860,23 @@ test("step aside: the one-minute 'pulse' alarm does it; the popup and settings s
 test("alarm: install and browser start both register the 5-minute 'sweep' alarm", async () => {
   const c = makeChrome({ tabs: [front()] });
   boot(c);
-  eq(c.state.alarms, {}, "before any event");
+  eq(c.state.alarms, {}, "at the instant the worker starts, before anything has run");
   c.runtime.onInstalled.fire({ reason: "install" }); await tick(20);
   eq(c.state.alarms, { sweep: { periodInMinutes: 5 }, pulse: { periodInMinutes: 1 } }, "after onInstalled");
   eq(c.state.badge.text, "1", "badge set on install");
   const c2 = makeChrome(); boot(c2);
   c2.runtime.onStartup.fire();
   eq(c2.state.alarms, { sweep: { periodInMinutes: 5 }, pulse: { periodInMinutes: 1 } }, "after onStartup");
+});
+
+test("alarm: a worker that starts with its alarms gone puts them back, and leaves ones that exist alone", async () => {
+  // 2026-12-28: two copies loaded and switched on, neither heard from in nine days
+  const c = makeChrome({ tabs: [front()] });
+  boot(c); await tick(40);
+  eq(c.state.alarms, { sweep: { periodInMinutes: 5 }, pulse: { periodInMinutes: 1 } }, "no install or startup event: restored at worker start");
+  delete c.state.alarms.pulse; c.state.alarms.sweep = { periodInMinutes: 5, kept: true };
+  c.restartWorker(); boot(c); await tick(40);
+  eq(c.state.alarms, { sweep: { periodInMinutes: 5, kept: true }, pulse: { periodInMinutes: 1 } }, "the missing one is back; the other was not re-created");
 });
 
 test("alarm: a restarted worker (no install/startup event) still sweeps when the 'sweep' alarm fires; other alarms do nothing", async () => {

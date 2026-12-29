@@ -45,7 +45,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "1.4.9"
+VERSION = "1.5.0"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 LABEL = "local.guardian"
@@ -154,6 +154,14 @@ DEFAULT_CONFIG = {
     # quit app's caches while the disk is tight.
     "disk": {"ledger_hours": 6, "alert_drop_gb": 3, "alert_window_minutes": 60,
              "clear_caches_on_quit": True, "clear_on_quit_below_gb": 40,
+             # Emergency: below this the disk is about to run out, and swap lives on it. An 8 GB Mac
+             # sat at 3.2 GB free with 9.5 GB of swap for two days and then logged "No space left on
+             # device"; the once-a-day offer had already been made and the caches were empty. Under
+             # this line Guardian speaks up every hour, clears caches every half hour instead of every
+             # six, offers "Free up disk space" again after four hours, and may refresh an AI app set
+             # to auto at emergency_refresh_gb instead of its usual size: each of that week's four
+             # refreshes gave 1.5-2.7 GB of disk back, because a quit app's swap is freed.
+             "emergency_gb": 5, "emergency_refresh_gb": 1.5,
              # Below the floor, once a day while the owner is at the keyboard, the shield opens
              # "Free up disk space": the biggest things that are theirs to decide, one click each.
              "offer_free_space": True, "free_space_min_mb": 300, "free_space_sessions_days": 60},
@@ -219,6 +227,10 @@ DEFAULT_CONFIG = {
         "min_folder_mb": 50,
         "destination": "",
         "second_homes": [],          # folders (a cloud drive, a network share) to look in for second copies
+        # Cloud folders a move may go to when you pick one in "Free up disk space". The archive is
+        # written there, the cloud app uploads it, and Guardian then asks macOS to keep it online
+        # only, which is when the space comes back. [] turns it off.
+        "cloud": ["Dropbox"],
         "remind_days": 7,
         "offer": True,
         "offer_below_gb": 40,
@@ -239,6 +251,21 @@ DEFAULT_CONFIG = {
     # kept the engine at 1.1 GB), and every thread kept active costs memory.
     "coach": {"session_dirs": [".codex/sessions"], "thread_mb": 300, "active_hours": 2, "active_minutes": 30,
               "many_threads": 4},
+    # Idle apps: on a small Mac the trouble is often the sum, not one app. A week on an 8 GB Mac:
+    # memory tight 85% of the time, 39 episodes, and after the last ChatGPT refresh nothing was
+    # done for three and a half days, because no app was over its own limit. Xcode (2 GB, open
+    # for two weeks, 0.6% CPU) was the biggest app in 36 of the 39 episodes. So when memory has
+    # been tight this long, the biggest ordinary app that has not been in front or busy for
+    # idle_minutes is named, with a button that quits it the way Cmd+Q does (it asks about unsaved
+    # work itself). Never automatic. Apps in `protect`, in refresh.apps or in `never` are not named.
+    "idle_apps": {"offer": True, "min_mb": 700, "idle_minutes": 90, "pressure_minutes": 20, "cpu_pct": 3,
+                  "snooze_hours": 12, "never": []},
+    # Developer tools: a booted iOS Simulator is about 200 small programs, none of them big, that
+    # were counted as "other" (2.4 GB on that Mac, booted for fourteen days). They are now one
+    # line, "iOS Simulator". simulator: "ask" (a button on the shield), "auto" (act mode: shut it
+    # down when memory is tight and neither Xcode nor the Simulator has been in front for
+    # simulator_idle_minutes) or "never". Xcode boots it again on the next run.
+    "devtools": {"simulator": "ask", "simulator_min_mb": 500, "simulator_idle_minutes": 30},
     # Early warning: swap climbing this fast came before 19 of the first real day's 25
     # critical spells, usually by 5 to 12 minutes.
     # max_free_pct: swap also jumps when macOS has just moved a batch of squeezed memory to disk,
@@ -828,6 +855,13 @@ def classify(procs: list, cfg: dict, my_uid: int, vm_lookup=None) -> list:
             p.cls = "browser/renderer"
             p.key = p.app or p.name
             continue
+        # Everything inside a booted iOS Simulator: its own launchd and the ~200 programs under it,
+        # whose paths look like system services or like apps of their own.
+        if p.name == "launchd_sim" or any(m in p.comm for m in SIM_MARKS) or \
+                (p.ppid in by_pid and by_pid[p.ppid].name == "launchd_sim"):
+            p.cls = "simulator"
+            p.key = SIM_KEY
+            continue
         # Electron renderers ("Claude Helper (Renderer)", "Dropbox Helper (Renderer)") fall
         # through to their app below and keep a /renderer suffix for the fat-renderer rule.
         if not p.is_gui and any(word_in(mark, low_args) for mark in mw):
@@ -894,6 +928,9 @@ def classify(procs: list, cfg: dict, my_uid: int, vm_lookup=None) -> list:
     return procs
 
 
+SIM_KEY = "iOS Simulator"
+SIM_MARKS = ("/CoreSimulator/Devices/", ".simruntime/", "/RuntimeRoot/", "/CoreSimulator.framework/")
+SIM_FRONT = ("Simulator", "Xcode")       # either in front means the simulator is in use
 VM_NAME = "com.apple.Virtualization.VirtualMachine"
 VM_OWNERS = {}        # pid -> (when it started, when we looked, owner or "")
 
@@ -1363,7 +1400,19 @@ class Engine:
 
         # ---- disk as swap ceiling
         dfree = sample.get("disk_free_gb")
-        if dfree is not None and dfree < cfg["disk_floor_gb"] and \
+        if disk_emergency(sample, cfg):
+            # almost out: clear what can be cleared every half hour, and say so every hour
+            if self._cooldown_ok("disk-emergency-reclaim", now, 1800):
+                self.last_notify["disk"] = now
+                decisions.append(Decision("reclaim", None,
+                                          f"Only {dfree}GB of disk is left. Swap lives there too.",
+                                          "disk", "crit"))
+            if self._cooldown_ok("disk-emergency", now, 3600):
+                hint = " Click the Guardian shield: Free up disk space." if menu_installed() else ""
+                decisions.append(Decision("notify", None,
+                                          f"The disk is almost full: {dfree} GB left. When it runs out, apps cannot "
+                                          f"save and the Mac can freeze.{hint}", "disk", "crit"))
+        elif dfree is not None and dfree < cfg["disk_floor_gb"] and \
                 self._cooldown_ok("disk", now, cfg["scratch"]["cooldown_hours"] * 3600):
             decisions.append(Decision("reclaim", None,
                                       f"Only {dfree}GB free on disk. Swap cannot grow past that; memory freezes get likelier.",
@@ -1634,7 +1683,8 @@ def apply_decisions(decisions: list, cfg: dict, quiet: str = "", dry_run: bool =
                     for tier in ("safe", "safe-old"):
                         freed += scratch.reclaim(tier, dry_run=False, running=running, rows=rows)["freed_mb"]
                     rec["result"] = f"reclaimed {freed / 1024:.1f}GB of caches/old logs"
-                    if not quiet:
+                    # in a disk emergency this runs every half hour: only a run that freed something speaks
+                    if not quiet and (d.severity != "crit" or freed >= 100):
                         notify("Guardian", f"{d.reason} Freed {freed / 1024:.1f}GB of rebuildable caches.", cfg)
                 else:
                     rec["result"] = f"would reclaim {could / 1024:.1f}GB (safe tiers)"
@@ -1698,6 +1748,218 @@ def under_pressure(sample: dict, cfg: dict) -> bool:
     free = sample.get("free_pct")
     return sample.get("pressure_level", 1) >= cfg["pressure_warn_level"] or (
         free is not None and free <= cfg["free_pct_floor"]) or lag_level(sample, cfg) != "none"
+
+
+def disk_emergency(sample: dict, cfg: dict) -> bool:
+    """The disk is about to run out (see disk.emergency_gb)."""
+    free = sample.get("disk_free_gb")
+    return free is not None and free < float((cfg.get("disk") or {}).get("emergency_gb") or 0)
+
+
+def how_long(seconds: float) -> str:
+    """'40 minutes', '3 hours', '2 days': for a sentence, not a table."""
+    m = int(seconds // 60)
+    if m < 90:
+        return f"{max(1, m)} minute{'s' if m != 1 else ''}"
+    h = round(seconds / 3600)
+    if h < 36:
+        return f"{h} hours"
+    return f"{round(seconds / 86400)} days"
+
+
+# ---- Idle apps and the iOS Simulator: what to let go of when the sum is the problem ----------
+
+def idle_track(state: dict, groups: list, front: str, now: float, cfg: dict, pressured: bool) -> dict:
+    """Remember when each app was last in front or busy, and since when memory has been tight.
+    An app first seen now counts as used now: a restarted helper knows nothing about yesterday."""
+    icfg = cfg.get("idle_apps") or {}
+    apps = state.setdefault("apps", {})
+    here = set()
+    for g in groups:
+        k = g["key"]
+        here.add(k)
+        if k == SIM_KEY:                  # a booted simulator is never quiet; in use means in front
+            used = front in SIM_FRONT
+        else:
+            used = k == front or g["cpu"] >= float(icfg.get("cpu_pct", 3))
+        if used or k not in apps:
+            apps[k] = now
+    for k in list(apps):
+        if k not in here:
+            del apps[k]
+    state["tight_since"] = (state.get("tight_since") or now) if pressured else None
+    return state
+
+
+def idle_app_pick(state: dict, groups: list, cfg: dict, now: float):
+    """The biggest ordinary app that has sat unused while memory stayed tight, or None.
+    {'app', 'mb', 'idle_s', 'tight_s'}"""
+    icfg = cfg.get("idle_apps") or {}
+    since = state.get("tight_since")
+    if not icfg.get("offer", True) or not since or now - since < float(icfg.get("pressure_minutes", 20)) * 60:
+        return None
+    skip = set(cfg.get("protect") or []) | set(cfg.get("ai_apps") or []) | set(icfg.get("never") or []) \
+        | set((cfg.get("refresh") or {}).get("apps") or {}) | set(cfg.get("quiet_when_running") or [])
+    snooze, best = state.get("snooze") or {}, None
+    for g in groups:
+        if g["class"] != "gui_app" or g["key"] in skip or g["rss_mb"] < float(icfg.get("min_mb", 700)):
+            continue
+        idle = now - (state.get("apps") or {}).get(g["key"], now)
+        if idle < float(icfg.get("idle_minutes", 90)) * 60 or snooze.get(g["key"], 0) > now:
+            continue
+        if best is None or g["rss_mb"] > best["mb"]:
+            best = {"app": g["key"], "mb": g["rss_mb"], "idle_s": idle, "tight_s": now - since}
+    return best
+
+
+def simulator_state(procs: list, groups: list, state: dict, now: float):
+    """A booted iOS Simulator: {'mb', 'n', 'idle_s', 'up_s'}, or None when none is booted (the
+    few services Xcode keeps around after a shutdown do not count)."""
+    boots = [p for p in procs or [] if p.cls == "simulator" and p.name == "launchd_sim"]
+    g = next((g for g in groups if g["key"] == SIM_KEY), None)
+    if not boots or not g:
+        return None
+    return {"mb": g["rss_mb"], "n": g["n"], "idle_s": now - (state.get("apps") or {}).get(SIM_KEY, now),
+            "up_s": max(p.etime_s for p in boots)}
+
+
+def simulator_due(sim, sample: dict, cfg: dict) -> bool:
+    """Worth shutting down: booted, big enough, unused long enough, and memory is tight."""
+    dcfg = cfg.get("devtools") or {}
+    return bool(sim and dcfg.get("simulator", "ask") != "never" and under_pressure(sample, cfg)
+                and sim["mb"] >= float(dcfg.get("simulator_min_mb", 500))
+                and sim["idle_s"] >= float(dcfg.get("simulator_idle_minutes", 30)) * 60)
+
+
+def simulator_shutdown(run=None) -> tuple:
+    """(ok, what happened). `xcrun simctl shutdown all` is what Simulator > Device > Shutdown does."""
+    run = run or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=90))
+    try:
+        r = run(["xcrun", "simctl", "shutdown", "all"])
+    except Exception as e:
+        return False, f"could not run Xcode's simulator tool ({e.__class__.__name__})"
+    if r.returncode != 0:
+        return False, (r.stderr or "the simulator tool refused").strip().splitlines()[-1][:200]
+    return True, ""
+
+
+def quit_app(app: str, run=None) -> tuple:
+    """Ask an app to quit the way Cmd+Q does: it asks about unsaved work itself. (ok, why not)."""
+    if not re.fullmatch(r"[\w .+\-()&']{1,80}", app or ""):
+        return False, "that is not an app name"
+    run = run or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=30))
+    try:
+        r = run(["osascript", "-e", f'tell application "{app}" to quit'])
+    except Exception as e:
+        return False, f"macOS did not answer ({e.__class__.__name__})"
+    return (True, "") if r.returncode == 0 else (False, (r.stderr or "macOS refused").strip()[:200])
+
+
+def ai_sessions(procs: list) -> list:
+    """Agent sessions per AI app and what each drags along: every Claude Code or Codex session
+    starts its own copy of every tool server (six copies of one server were running on one Mac).
+    [{'app', 'sessions', 'helpers', 'mb'}], biggest first."""
+    by_pid = {p.pid: p for p in procs}
+    kids = defaultdict(list)
+    for p in procs:
+        kids[p.ppid].append(p)
+
+    def owner(p) -> str:
+        q, hops = by_pid.get(p.ppid), 0
+        while q is not None and hops < 12:              # the app it was started from, if any
+            if q.cls.split("/")[0] == "ai_app":
+                return q.key
+            q, hops = by_pid.get(q.ppid), hops + 1
+        m = re.search(r"/Applications/([^/]+)\.app/", p.comm) or re.search(r"/Application Support/([^/]+)/", p.comm)
+        return m.group(1) if m else p.name.lower() + " (Terminal)"
+
+    out = {}
+    for p in procs:
+        if p.cls.split("/")[0] != "agent_session" or p.name.lower() not in ("claude", "codex"):
+            continue
+        par = by_pid.get(p.ppid)
+        if par is not None and par.name == p.name and par.cls == p.cls:   # its own child process, not a session
+            continue
+        app = owner(p)
+        row = out.setdefault(app, {"app": app, "sessions": 0, "helpers": 0, "mb": 0.0})
+        row["sessions"] += 1
+        row["mb"] += p.rss_mb
+        todo, seen = list(kids.get(p.pid, [])), set()
+        while todo:
+            c = todo.pop()
+            if c.pid in seen:
+                continue
+            seen.add(c.pid)
+            row["helpers"] += 1
+            row["mb"] += c.rss_mb
+            todo.extend(kids.get(c.pid, []))
+    for row in out.values():
+        row["mb"] = round(row["mb"])
+    return sorted(out.values(), key=lambda r: -r["mb"])
+
+
+def idle_tick(cfg: dict, snap: dict, state: dict, now: float, dry_run: bool = False, shutdown=None) -> list:
+    """Once per sample, after idle_track. Says once (per app, per snooze) that an idle app could be
+    quit, and in act mode with devtools.simulator = "auto" shuts an unused simulator down.
+    Returns what it did: ['said:Xcode', 'simulator:shutdown']."""
+    did = []
+    if snap.get("quiet") or cfg["mode"] == "observe":
+        return did
+    told = state.setdefault("told", {})
+    sim = simulator_state(snap.get("procs"), snap["groups"], state, now)
+    if simulator_due(sim, snap["sample"], cfg):
+        auto = (cfg.get("devtools") or {}).get("simulator") == "auto" and cfg["mode"] == "act"
+        if auto and now - told.get("sim-auto", 0) > 1800:
+            told["sim-auto"] = now
+            ok, why = (True, "dry-run") if dry_run else (shutdown or simulator_shutdown)()
+            log_event("devtools", what="simulator", phase="shutdown" if ok else "failed", why=why, by="auto",
+                      mb=sim["mb"], n=sim["n"], idle_min=int(sim["idle_s"] // 60), dry_run=dry_run)
+            if ok and not dry_run:
+                notify("Guardian", f"Shut down an iOS Simulator nobody had used for {how_long(sim['idle_s'])} "
+                                   f"({sim['mb'] / 1024:.1f} GB). Xcode starts it again on the next run.", cfg)
+            did.append("simulator:shutdown" if ok else "simulator:failed")
+        elif not auto and now - told.get(SIM_KEY, 0) > 12 * 3600:
+            told[SIM_KEY] = now
+            log_event("devtools", what="simulator", phase="offered", mb=sim["mb"], n=sim["n"],
+                      idle_min=int(sim["idle_s"] // 60))
+            if not dry_run:
+                notify("Guardian", f"An iOS Simulator nobody has used for {how_long(sim['idle_s'])} holds "
+                                   f"{sim['mb'] / 1024:.1f} GB. Click the Guardian shield to shut it down.", cfg)
+            did.append("said:" + SIM_KEY)
+    pick = idle_app_pick(state, snap["groups"], cfg, now)
+    snooze_s = float((cfg.get("idle_apps") or {}).get("snooze_hours", 12)) * 3600
+    if pick and now - told.get(pick["app"], 0) > snooze_s:
+        told[pick["app"]] = now
+        log_event("idle_app", app=pick["app"], mb=pick["mb"], idle_min=int(pick["idle_s"] // 60),
+                  tight_min=int(pick["tight_s"] // 60), phase="offered")
+        if not dry_run:
+            notify("Guardian", f"Memory has been tight for {how_long(pick['tight_s'])}. {pick['app']} holds "
+                               f"{pick['mb'] / 1024:.1f} GB and has not been used for {how_long(pick['idle_s'])}: "
+                               "the Guardian shield can quit it.", cfg)
+        did.append("said:" + pick["app"])
+    return did
+
+
+def cloud_settle_tick(cfg: dict, give_back=None) -> dict:
+    """Archives that were moved into a cloud folder: once one has uploaded, ask macOS to keep it
+    online only. That is the moment the move frees its space, and the diary says so once."""
+    import archive
+    try:
+        rows = archive.read_manifest(archive_manifest())
+        if not archive.cloud_rows(rows):
+            return {"freed": [], "waiting": [], "online": 0}
+        res = archive.settle_cloud(rows, **({"give_back": give_back} if give_back else {}))
+    except Exception as e:
+        log_event("error", error=repr(e), job="cloud-settle", where=error_where(e))
+        return {"freed": [], "waiting": [], "online": 0}
+    for name, mb in res["freed"]:
+        log_event("archive", phase="online-only", name=name, mb=mb)
+    if res["freed"]:
+        mb = sum(m for _n, m in res["freed"])
+        notify("Guardian", f"{len(res['freed'])} archive{'s' if len(res['freed']) != 1 else ''} finished uploading "
+                           f"and {'are' if len(res['freed']) != 1 else 'is'} now kept online only: "
+                           f"{mb / 1024:.1f} GB of disk is free again.", cfg)
+    return res
 
 
 def newest_mtime(paths: list) -> float:
@@ -1828,9 +2090,14 @@ def refresh_due(mode: str, grp, sample: dict, cfg: dict, st: dict, now: float, l
     if grp is None:
         return "not running"
     floor_mb = refresh_min_mb(rcfg, app or grp.get("key", ""), sample.get("mem_total_mb") or 0)
+    # The disk is almost full and swap is on it: quitting an app is the one thing that gives swap
+    # back, so an app set to auto is worth refreshing at a smaller size, tight memory or not.
+    full = mode == "auto" and disk_emergency(sample, cfg) and (sample.get("swap_used_mb") or 0) >= 1024
+    if full:
+        floor_mb = min(floor_mb, int(float(cfg["disk"].get("emergency_refresh_gb", 1.5)) * 1024))
     if grp["rss_mb"] < floor_mb and not vm_is_idle:
         return f"only {grp['rss_mb'] / 1024:.1f}GB (acts at {round(floor_mb / 1024, 1):g}GB)"
-    if rcfg["only_under_pressure"] and not under_pressure(sample, cfg) \
+    if rcfg["only_under_pressure"] and not under_pressure(sample, cfg) and not full \
             and not outgrown_after_slow(grp, sample, cfg, last_slow, now) and not vm_is_idle:
         return "no memory pressure"
     if now - st.get("last", 0) < rcfg["cooldown_hours"] * 3600:
@@ -2456,21 +2723,52 @@ def big_items(folders: list, top: int = 12) -> list:
 # dialog lists the biggest of them; a folder moves to the drive as a checked, restorable
 # archive on one click, and so does a file (since 1.4.5); either can be shown in Finder first.
 
-def free_space_candidates(cfg: dict, plan: dict, big: list, sessions: dict = None, home: Path = None) -> list:
+def cloud_place(cfg: dict, clouds: list = None):
+    """The cloud folder a move may go to: the first one named in archive.cloud that is on this Mac
+    and that macOS itself keeps in step (only those can be made online-only). {name, path} or None."""
+    import archive
+    wanted = (cfg.get("archive") or {}).get("cloud") or []
+    for c in (cloud_folders() if clouds is None else clouds):
+        if c["name"] in wanted and archive.is_cloud_path(os.path.join(c["path"], "x")):
+            return c
+    return None
+
+
+def free_space_candidates(cfg: dict, plan: dict, big: list, sessions: dict = None, home: Path = None,
+                          rebuild: list = None) -> list:
     """What could go, biggest first, at most twelve. `plan` is archive_plan(cfg) (work folders) and
     `big` is big_items(...). Each id carries the full path: two folders called Project under two
     roots are two rows. Old Codex threads are not listed: they are sessions, which Guardian never
     removes, and the archive refuses them anyway (`sessions` is accepted and ignored)."""
+    import archive
     home = home or HOME
     min_mb = (cfg.get("disk") or {}).get("free_space_min_mb", 300)
     out, seen = [], set()
+    # A work folder Guardian watches (Documents/Codex) is offered folder by folder, each only once
+    # it has gone unused. Listed whole it was the first row on the first real Mac: 16.6 GB, "last
+    # changed today", one click from moving every live project. Neither it nor a folder around it
+    # is a row.
+    roots = []
+    for raw in (cfg.get("archive") or {}).get("roots") or []:
+        try:
+            roots.append(os.path.realpath(archive.resolve_root(raw, home)))
+        except OSError:
+            pass
+    holds_root = lambda path: any(r == path or r.startswith(path + os.sep) for r in roots)     # noqa: E731
+    # Things an app rebuilds by itself (Xcode's build products): cleared, not moved, and only on a click.
+    for r in rebuild or []:
+        apps = r.get("app") or []
+        apps = [apps] if isinstance(apps, str) else list(apps)
+        out.append({"id": f"clear:{r['name']}", "kind": "clear", "name": r["name"], "path": (r.get("paths") or [""])[0],
+                    "mb": r["mb"], "apps": apps,
+                    "label": f"{r['name']}: {r['mb'] / 1024:.1f} GB to clear, not move ({r['what'].split(';')[-1].strip()})"})
     for c in (plan or {}).get("move") or []:
         seen.add(c["path"])
         out.append({"id": f"work:{c['path']}", "kind": "folder", "root": c["root"], "name": c["name"], "path": c["path"],
                     "mb": c["mb"], "days": (plan or {}).get("days", 30),
                     "label": f"{c['name']}: {c['mb'] / 1024:.1f} GB work folder, unused {c['age_days']} days"})
     for mb, when, path in big or []:
-        if path in seen or mb < min_mb:
+        if path in seen or mb < min_mb or holds_root(os.path.realpath(path)):
             continue
         seen.add(path)
         short = path.replace(str(home), "~")
@@ -2485,10 +2783,12 @@ def free_space_candidates(cfg: dict, plan: dict, big: list, sessions: dict = Non
     return sorted(out, key=lambda c: -c["mb"])[:12]
 
 
-def free_space_dialog(cands: list, free_gb, floor_gb, volume) -> dict:
+def free_space_dialog(cands: list, free_gb, floor_gb, volume, cloud=None) -> dict:
     """The dialog the menu bar app draws. Pick one item; the buttons act on it."""
     folders = [c for c in cands if c["kind"] == "folder"]
     where = volume["name"] if volume else None
+    movable = [c for c in cands if c["kind"] != "clear"]
+    clearable = [c for c in cands if c["kind"] == "clear"]
     if not cands:
         intro = (f"{free_gb:.0f} GB free; Guardian's floor is {floor_gb} GB. Nothing big enough to be worth moving "
                  "was found in Downloads, Documents, Desktop or your work folders.")
@@ -2496,12 +2796,22 @@ def free_space_dialog(cands: list, free_gb, floor_gb, volume) -> dict:
         intro = (f"{free_gb:.0f} GB free; Guardian's floor is {floor_gb} GB. Free disk is also the room swap can grow "
                  "into. These are the biggest things that are yours to decide. "
                  + (f"Whatever you pick moves to {where} as a checked archive and can be brought back with one "
-                    "command. " if where else "Plug in an external drive to move things off this Mac; until then "
+                    "command. " if where else
+                    f"With no external drive connected, a pick can move to {cloud['name']}: it uploads from this Mac "
+                    "and its space comes back when the upload is done. " if cloud else
+                    "Plug in an external drive to move things off this Mac; until then "
                     "Show it in Finder lets you decide about each one."))
     buttons = [{"label": "Close", "do": "close"}]
     if cands:
         buttons.append({"label": "Show it in Finder", "do": "send", "action": "free_space_reveal"})
-    if where and cands:
+    if clearable:
+        buttons.append({"label": "Clear it (it rebuilds)", "do": "send", "action": "free_space_clear",
+                        "working": "Clearing..."})
+    if cloud and movable:
+        buttons.append({"label": f"Move it to {cloud['name']}", "do": "send", "action": "free_space_move",
+                        "args": {"cloud": True},
+                        "working": f"Copying into {cloud['name']} and checking the copy..."})
+    if where and movable:
         # Never the Return key: the dialog can open while someone is typing elsewhere.
         buttons.append({"label": f"Move it to {where}", "do": "send", "action": "free_space_move",
                         "working": "Copying to the drive and checking the copy (this can take a while)..."})
@@ -2515,9 +2825,13 @@ def free_space_dialog(cands: list, free_gb, floor_gb, volume) -> dict:
                             "working": "Copying each folder to the drive and checking it..."})
     return {"heading": "Free up disk space", "intro": intro,
             "choices": {"label": "Biggest items", "items": [{"id": c["id"], "label": c["label"]} for c in cands]},
-            "footer": ("Nothing is deleted. A moved folder or file exists on the drive as one .tar with a recorded checksum; "
-                       "`guardian.py archive --restore NAME` brings it back. Caches and old logs are cleared by Guardian "
-                       "on its own and are not listed here."),
+            "footer": ("Nothing of yours is deleted. A moved folder or file exists on the drive"
+                       + (f" or in {cloud['name']}" if cloud else "") + " as one .tar with a recorded checksum; "
+                       "`guardian.py archive --restore NAME` brings it back. "
+                       + (f"A move to {cloud['name']} needs room for the copy first, and frees the space only once "
+                          f"{cloud['name']} has uploaded it. " if cloud else "")
+                       + ("\"Clear it\" is for the rows that say so: files an app makes again by itself. " if clearable else "")
+                       + "Caches and old logs are cleared by Guardian on its own and are not listed here."),
             "buttons": buttons}
 
 
@@ -2525,14 +2839,19 @@ def free_space_build(cfg: dict, menu: dict, show: bool = True) -> dict:
     """Measure (a minute: the work folders and the biggest items), write the dialog, remember the
     list for the clicks that follow."""
     import archive
+    import scratch
     plan = archive_plan(cfg)
     big = big_items([HOME / "Downloads", HOME / "Documents", HOME / "Desktop"], 20)
-    cands = free_space_candidates(cfg, plan, big)
+    min_mb = (cfg.get("disk") or {}).get("free_space_min_mb", 300)
+    rebuild = [r for a in sorted(scratch.rebuild_apps())             # only their rows are measured: seconds
+               for r in scratch.rebuildable(scratch.census(only_app=a)) if r["mb"] >= min_mb]
+    cands = free_space_candidates(cfg, plan, big, rebuild=rebuild)
     vols = archive.volumes()
     volume = (plan.get("volume") or (max(vols, key=lambda v: v["free_mb"]) if vols else None))
+    cloud = cloud_place(cfg)
     free = sample_system().get("disk_free_gb") or 0
-    menu["free_space"] = {"ts": time.time(), "cands": cands, "volume": volume}
-    spec = free_space_dialog(cands, free, cfg["disk_floor_gb"], volume)
+    menu["free_space"] = {"ts": time.time(), "cands": cands, "volume": volume, "cloud": cloud}
+    spec = free_space_dialog(cands, free, cfg["disk_floor_gb"], volume, cloud)
     if show:
         show_dialog("free-space.json", spec, "Free up disk space")
     log_event("free_space", phase="shown" if show else "listed", items=len(cands),
@@ -2540,7 +2859,39 @@ def free_space_build(cfg: dict, menu: dict, show: bool = True) -> dict:
     return spec
 
 
-def free_space_move(cfg: dict, menu: dict, picked: str, everything: bool = False) -> dict:
+def cloud_volume(cloud: dict, free_mb: float, keep_mb: float = 2048) -> dict:
+    """A cloud folder dressed as a drive for the archive code. Its room is this Mac's own free
+    space less a reserve: the copy is written here first and only leaves when it has uploaded."""
+    return {"name": cloud["name"], "path": cloud["path"], "base": cloud["path"], "cloud": True,
+            "free_mb": max(0, int(free_mb - keep_mb))}
+
+
+def free_space_clear(cfg: dict, menu: dict, picked: str, running: set = None) -> dict:
+    """Clear the one rebuildable row that was picked (Xcode's build products). Its app must be closed."""
+    import scratch
+    fs = menu.get("free_space") or {}
+    c = next((c for c in fs.get("cands") or [] if c["id"] == picked), None)
+    if c is None:
+        return {"text": "Open \"Free up disk space\" again and pick an item.", "ok": False}
+    if c["kind"] != "clear":
+        return {"text": f"{c.get('name')} is yours, so Guardian does not delete it: it can be moved, not cleared.",
+                "ok": False}
+    if running is None:
+        running = running_apps(classify(list_processes(), cfg, os.getuid()))
+    busy = next((a for a in c.get("apps") or [] if a in running), None)
+    if busy:
+        return {"text": f"Quit {busy} first: it is using those files. Then click Clear it again.", "ok": False}
+    res = scratch.reclaim("review", dry_run=False, running=running, only=c["name"])
+    freed = res["freed_mb"]
+    log_event("free_space", phase="cleared", name=c["name"], mb=freed, skipped=res["skipped"][:3])
+    if freed or not res["skipped"]:
+        fs["cands"] = [x for x in fs.get("cands") or [] if x["id"] != picked]
+    free = sample_system().get("disk_free_gb")
+    return {"text": f"Cleared {c['name']}: {freed / 1024:.1f} GB. {free} GB free now. It is rebuilt when it is needed.",
+            "ok": True, "mb": freed}
+
+
+def free_space_move(cfg: dict, menu: dict, picked: str, everything: bool = False, to_cloud: bool = False) -> dict:
     """Move exactly what was approved in the dialog: the one picked row, or (Move all) every unused
     work folder shown, never the selection along with them. Each goes through the checked
     copy-then-remove of the archive. Every item ends as moved, partly moved, or stayed (with why)."""
@@ -2551,6 +2902,13 @@ def free_space_move(cfg: dict, menu: dict, picked: str, everything: bool = False
     else:
         chosen = [c for c in cands if c["id"] == picked][:1]
     volume = fs.get("volume")
+    if to_cloud:
+        cloud = fs.get("cloud")
+        if not cloud or not os.path.isdir(cloud["path"]):
+            return {"text": "No cloud folder is set up on this Mac.", "moved": [], "ok": False}
+        volume = cloud_volume(cloud, (sample_system().get("disk_free_gb") or 0) * 1024)
+    if chosen and chosen[0]["kind"] == "clear":
+        return {"text": f"{chosen[0]['name']} is cleared, not moved: use \"Clear it\".", "moved": [], "ok": False}
     if not chosen or not volume:
         return {"text": "Open \"Free up disk space\" again and pick an item." if not chosen else
                 "No external drive is connected.", "moved": [], "ok": False}
@@ -2559,9 +2917,14 @@ def free_space_move(cfg: dict, menu: dict, picked: str, everything: bool = False
         name = c.get("name") or Path(c["path"]).name
         try:
             if c["id"].startswith("work:"):
-                plan = archive_plan(cfg, days=c["days"], only=[c["name"]], roots=[c["root"]], to=volume["name"])
+                plan = archive_plan(cfg, days=c["days"], only=[c["name"]], roots=[c["root"]],
+                                    to="" if to_cloud else volume["name"])
                 plan["move"] = [m for m in plan["move"] if m["path"] == c["path"]]     # the row shown, no other
                 plan["mb"] = sum(m["mb"] for m in plan["move"])
+                if to_cloud:                  # the cloud folder stands in for the drive the plan looked for
+                    need = sum(m["logical_mb"] for m in plan["move"]) * 1.05 + 1024
+                    plan["volume"], plan["why"] = (volume, "") if volume["free_mb"] >= need else \
+                        (None, f"this Mac needs {need / 1024:.0f} GB free to make the copy before it can upload")
                 why = "" if plan["move"] and plan["volume"] else \
                     plan.get("why") or "it was used again since the list was made"
             else:
@@ -2595,8 +2958,13 @@ def free_space_move(cfg: dict, menu: dict, picked: str, everything: bool = False
         left.append(c)
     fs["cands"] = left
     free = sample_system().get("disk_free_gb")
-    text = (f"Moved {len(moved)} item{'s' if len(moved) != 1 else ''} ({mb / 1024:.1f} GB) to {volume['name']}, each "
-            f"copy checked; {free} GB free now." if moved else "Nothing was moved.")
+    if moved and to_cloud:
+        text = (f"Moved {len(moved)} item{'s' if len(moved) != 1 else ''} ({mb / 1024:.1f} GB) into {volume['name']}, "
+                f"each copy checked. The space comes back when {volume['name']} has finished uploading; Guardian "
+                "then keeps the copy online only and tells you.")
+    else:
+        text = (f"Moved {len(moved)} item{'s' if len(moved) != 1 else ''} ({mb / 1024:.1f} GB) to {volume['name']}, each "
+                f"copy checked; {free} GB free now." if moved else "Nothing was moved.")
     for r in partly[:2]:
         text += f" {r['name']}: {r['why']}."
     if kept:
@@ -2609,7 +2977,7 @@ def free_space_move(cfg: dict, menu: dict, picked: str, everything: bool = False
 PARTIAL_DOWNLOADS = (".crdownload", ".download", ".part", ".partial", ".opdownload")
 
 
-def free_space_item_plan(c: dict, volume: dict, now: float = None):
+def free_space_item_plan(c: dict, volume: dict, now: float = None, vols: list = None):
     """(plan for archive_run, '') for one picked file or folder outside the work folders (Downloads,
     Documents, Desktop), or (None, why it stays). Something still being written (a download in
     progress, a folder an app saved into in the last hour) stays: the copy would not match."""
@@ -2634,7 +3002,13 @@ def free_space_item_plan(c: dict, volume: dict, now: float = None):
         return None, "it is a download that has not finished"
     if (now or time.time()) - newest < 3600:
         return None, "it changed in the last hour, so it may still be in use"
-    vol, why = archive.pick_destination(archive.volumes(), volume["name"], logical / 1048576)
+    if volume.get("cloud"):
+        need = logical / 1048576 * 1.05 + 1024
+        vol, why = (volume, "") if volume["free_mb"] >= need else \
+            (None, f"this Mac needs {need / 1024:.0f} GB free to make the copy before it can upload")
+    else:
+        vol, why = archive.pick_destination(archive.volumes() if vols is None else vols, volume["name"],
+                                            logical / 1048576)
     if vol is None:
         return None, why
     cand = {"root": str(p.parent), "name": p.name, "path": str(p), "mb": mb,
@@ -2650,7 +3024,7 @@ def free_space_reshow(cfg: dict, menu: dict, text: str, ok: bool) -> dict:
     window that said "Copying..." ends with what happened instead of waiting forever."""
     fs = menu.get("free_space") or {}
     spec = free_space_dialog(fs.get("cands") or [], sample_system().get("disk_free_gb") or 0,
-                             cfg["disk_floor_gb"], fs.get("volume"))
+                             cfg["disk_floor_gb"], fs.get("volume"), fs.get("cloud"))
     spec["status"] = {"text": text, "ok": ok}
     show_dialog("free-space.json", spec, "Free up disk space")
     return spec
@@ -2660,7 +3034,7 @@ def free_space_offer_path() -> Path:
     return LOG_DIR / "free-space-offer.json"
 
 
-def free_space_auto(cfg: dict, menu: dict, now: float = None) -> bool:
+def free_space_auto(cfg: dict, menu: dict, now: float = None, urgent: bool = False) -> bool:
     """The once-a-day offer when the disk is under the floor. Shown only when the list or the drive
     changed since the last time it was offered, or a week has passed: the same list every morning
     is a nag, not news. Remembered on disk, so a restart does not re-offer it. True when shown."""
@@ -2674,7 +3048,9 @@ def free_space_auto(cfg: dict, menu: dict, now: float = None) -> bool:
             last = json.loads(free_space_offer_path().read_text())
         except (OSError, ValueError):
             last = {}
-    if not ids or (ids == last.get("ids") and drive == last.get("drive") and now - last.get("ts", 0) < 7 * 86400):
+    # urgent: the disk is almost full, and the same list is still the list of what would help
+    if not ids or (not urgent and ids == last.get("ids") and drive == last.get("drive")
+                   and now - last.get("ts", 0) < 7 * 86400):
         log_event("free_space", phase="auto-skipped", items=len(ids))
         return False
     menu["free_space_auto"] = {"ids": ids, "drive": drive, "ts": now}
@@ -3093,7 +3469,7 @@ def archive_run(cfg: dict, plan: dict, announce: bool = False, out=print) -> dic
             (moved if r["ok"] else kept).append(r)
             out(f"    moved in {r['seconds']:.0f}s" + (f" ({r['why']})" if r["why"] else "") if r["ok"]
                 else f"    left where it was: {r['why']}")
-            if not r["ok"] and not os.path.ismount(vol["path"]):
+            if not r["ok"] and not vol.get("cloud") and not os.path.ismount(vol["path"]):
                 out(f"  {vol['name']} is no longer connected; stopping")
                 break
     finally:
@@ -3107,7 +3483,7 @@ def archive_run(cfg: dict, plan: dict, announce: bool = False, out=print) -> dic
         text = "No folder was moved."
     if kept:
         text += f" {len(kept)} stayed: " + "; ".join(f"{r['name']} ({r['why']})" for r in kept[:3]) + "."
-    if moved:
+    if moved and not vol.get("cloud"):
         text += f" They now exist only on {vol['name']}: make a second copy when you can (the shield has a button)."
     log_event("archive", phase="done", moved=len(moved), mb=mb, kept=[[r["name"], r["why"]] for r in kept],
               volume=vol["name"], free_before=free0, free_after=free1, text=text)
@@ -3122,7 +3498,8 @@ def archive_homes(cfg: dict) -> dict:
     answer holds when that drive is unplugged. Cheap: a few file lookups."""
     import archive
     rows = archive.read_manifest(archive_manifest())
-    there = archive.on_drive(rows)
+    # an archive in a cloud folder lives with the cloud service, not on one drive that can fail
+    there = [r for r in archive.on_drive(rows) if not archive.is_cloud_path(r["archive"])]
     places = [v["path"] for v in archive.volumes()] + \
              [str(archive.resolve_root(p)) for p in (cfg["archive"].get("second_homes") or [])]
     known = archive.recorded_copies(rows)
@@ -4396,8 +4773,33 @@ def build_issues(cfg: dict, snap: dict, menu: dict) -> list:
                               f"version {stale[1]} is on this Mac. On the page that opens, find Guardian for "
                               "Chrome and click its round arrow.",
                     "action": {"id": "open_extensions", "label": "Open Chrome's extensions page", "args": {}}})
+    idle = menu.get("idle") or {}
+    sim = simulator_state(snap.get("procs"), groups, idle, time.time())
+    if simulator_due(sim, s, cfg):
+        out.append({"id": "simulator", "severity": "warn",
+                    "title": f"An unused iOS Simulator holds {sim['mb'] / 1024:.1f} GB in {sim['n']} programs",
+                    "detail": f"It was started {how_long(sim['up_s'])} ago, and neither Xcode nor the Simulator has "
+                              f"been in front for {how_long(sim['idle_s'])}. Shutting it down closes the simulated "
+                              "iPhone; Xcode starts it again the next time you run an app.",
+                    "action": {"id": "simulator_shutdown", "label": "Shut down the simulator", "args": {}}})
+    pick = idle_app_pick(idle, groups, cfg, time.time())
+    if pick:
+        out.append({"id": f"idle:{pick['app']}", "severity": "info",
+                    "title": f"{pick['app']} holds {pick['mb'] / 1024:.1f} GB and has not been used for "
+                             f"{how_long(pick['idle_s'])}",
+                    "detail": f"Memory has been tight for {how_long(pick['tight_s'])} and no single app is over its "
+                              "limit: it is the sum. This is the biggest app you have not touched. Quitting it is "
+                              "the same as Cmd+Q: it asks about unsaved work first.",
+                    "action": {"id": "quit_app", "label": f"Quit {pick['app']}", "args": {"app": pick["app"]}}})
     disk = s.get("disk_free_gb")
-    if disk is not None and disk < cfg["disk_floor_gb"]:
+    if disk is not None and disk_emergency(s, cfg):
+        swap = (s.get("swap_used_mb") or 0) / 1024
+        out.append({"id": "disk-low", "severity": "crit", "title": f"The disk is almost full: {disk:.1f} GB left",
+                    "detail": "When it runs out, apps cannot save and the Mac can freeze. "
+                              + (f"{swap:.1f} GB of it is swap, which only quitting apps gives back. " if swap >= 2 else "")
+                              + "The biggest things you can clear or move are one click each.",
+                    "action": {"id": "free_space", "label": "Free up disk space", "args": {}}})
+    elif disk is not None and disk < cfg["disk_floor_gb"]:
         out.append({"id": "disk-low", "severity": "warn", "title": f"Only {disk:.0f} GB of disk is free",
                     "detail": "Free disk is also the room swap can grow into. Guardian clears caches on its own; the "
                               "biggest things that are yours to decide are one click each.",
@@ -4431,6 +4833,14 @@ def build_issues(cfg: dict, snap: dict, menu: dict) -> list:
                     "action": {"id": "second_copy",
                                "label": f"Copy them to {other['name']} too" if ready else "Make a second copy\u2026",
                                "args": {"to": other["path"]} if ready else {}}})
+    waiting = (menu.get("cloud") or {}).get("waiting") or []
+    if waiting:
+        gb = sum(mb for _n, mb, _w in waiting) / 1024
+        out.append({"id": "cloud-uploading", "severity": "info",
+                    "title": f"{len(waiting)} moved item{'s are' if len(waiting) != 1 else ' is'} still uploading "
+                             f"({gb:.1f} GB)",
+                    "detail": "The copy is in your cloud folder and checked. Its space on this Mac comes back when the "
+                              "upload is done; Guardian looks every five minutes and tells you."})
     order = {"crit": 0, "warn": 1, "info": 2}
     return sorted(out, key=lambda i: order[i["severity"]])
 
@@ -4741,15 +5151,34 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
         menu["trim"] = []
         say(f"Closed {rec['closed']} idle {app} helpers, about {rec['mb'] / 1024:.1f} GB. {app} itself was not touched."
             if rec["closed"] else f"No {app} helper has been idle long enough to trim.")
+    elif action == "simulator_shutdown":
+        ok, why = simulator_shutdown()
+        log_event("devtools", what="simulator", phase="shutdown" if ok else "failed", why=why, by="click")
+        say("The iOS Simulator is shut down. Xcode starts it again the next time you run an app." if ok
+            else f"The simulator did not shut down: {why}.", ok=ok)
+    elif action == "quit_app":
+        app = req.get("app")
+        idle = menu.setdefault("idle", {})
+        pick = idle_app_pick(idle, (menu.get("snap") or {}).get("groups") or [], cfg, time.time())
+        if not pick or pick["app"] != app:     # only the app the shield named, and only while it still applies
+            say(f"{app} is in use again, so it was left alone.", ok=False)
+            return False
+        ok, why = quit_app(app)
+        # either way it is not offered again today: a quit that was cancelled is an answer too
+        idle.setdefault("snooze", {})[app] = time.time() + float(cfg["idle_apps"].get("snooze_hours", 12)) * 3600
+        log_event("idle_app", app=app, mb=pick["mb"], idle_min=int(pick["idle_s"] // 60), phase="quit" if ok else "failed",
+                  why=why)
+        say(f"Asked {app} to quit ({pick['mb'] / 1024:.1f} GB). If it has unsaved work it is asking you about it now."
+            if ok else f"{app} could not be asked to quit: {why}.", ok=ok)
     elif action == "free_space":
         later(lambda: (free_space_build(cfg, menu), say("Opened \"Free up disk space\".")),
               "Measuring the biggest things on the disk (about a minute)...")
     elif action == "free_space_move":
-        picked, everything = req.get("thread"), bool(req.get("all"))
+        picked, everything, to_cloud = req.get("thread"), bool(req.get("all")), bool(req.get("cloud"))
 
         def job():
             try:
-                res = free_space_move(cfg, menu, picked, everything)
+                res = free_space_move(cfg, menu, picked, everything, to_cloud=to_cloud)
             except Exception as e:      # the dialog must hear how it ended, whatever happened
                 log_event("error", error=repr(e), job="free_space_move", where=error_where(e))
                 import archive
@@ -4760,6 +5189,18 @@ def handle_request(req: dict, cfg: dict, menu: dict) -> bool:
             if res["moved"]:
                 notify("Guardian", res["text"], cfg)
         later(job, "Copying to the drive and checking the copy...")
+    elif action == "free_space_clear":
+        picked = req.get("thread")
+
+        def clear_job():
+            try:
+                res = free_space_clear(cfg, menu, picked)
+            except Exception as e:
+                log_event("error", error=repr(e), job="free_space_clear", where=error_where(e))
+                res = {"text": f"Clearing stopped with an error ({e.__class__.__name__}).", "ok": False}
+            say(res["text"], ok=res["ok"])
+            free_space_reshow(cfg, menu, res["text"], res["ok"])
+        later(clear_job, "Clearing...")
     elif action == "free_space_reveal":
         picked = req.get("thread")
         c = next((c for c in (menu.get("free_space") or {}).get("cands", []) if c["id"] == picked), None)
@@ -5192,6 +5633,11 @@ def print_status(cfg: dict, snap: dict, n: int = 12):
     ai = [g for g in snap["groups"] if g["class"] in ("ai_app", "mcp_server", "agent_session", "mcp_orphan")]
     if ai:
         print("  AI on this Mac  : " + ", ".join(f"{g['key']} {fmt_gb(g['rss_mb'])}/{g['n']}p" for g in ai))
+    sess = ai_sessions(snap.get("procs") or [])
+    if sess:
+        print("  agent sessions  : " + "; ".join(
+            f"{r['app']}: {r['sessions']} session{'s' if r['sessions'] != 1 else ''} with {r['helpers']} helper "
+            f"program{'s' if r['helpers'] != 1 else ''}, {fmt_gb(r['mb'])}" for r in sess))
     watched = [g for g in snap["groups"] if g["class"] == "watched"]
     for g in watched:
         print(f"  watched         : {g['key']} {fmt_gb(g['rss_mb'])} {g['cpu']}% cpu")
@@ -5575,6 +6021,16 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                         archive_state["scan"], archive_state["next_check"] = None, 0.0
                     access = menu["access"] = again
                 archive_tick(cfg, snap, archive_state, background, time.time(), dry_run=dry_run)
+                # ---- idle apps and the simulator: who has not been used while memory stayed tight
+                t_now = time.time()
+                snap["front"] = MacAppOps().front_app() if IS_MAC else ""
+                idle_state = menu.setdefault("idle", {})
+                idle_track(idle_state, snap["groups"], snap["front"], t_now, cfg, under_pressure(snap["sample"], cfg))
+                idle_tick(cfg, snap, idle_state, t_now, dry_run=dry_run)
+                # ---- archives in a cloud folder: give the local copy back once it has uploaded
+                if t_now - menu.get("cloud_settled", 0.0) > 300 and not dry_run:
+                    menu["cloud_settled"] = t_now
+                    menu["cloud"] = cloud_settle_tick(cfg)
                 # ---- disk: ledger, fast-drop alert, caches of an app that just quit
                 dcfg, t_now = cfg["disk"], time.time()
                 free_gb = snap["sample"].get("disk_free_gb")
@@ -5593,14 +6049,16 @@ def watch(cfg: dict, once: bool = False, dry_run: bool = False, simulate: dict =
                 if guard is None:
                     import scratch
                     guard = scratch.guard_apps()
+                urgent = disk_emergency(snap["sample"], cfg)       # almost full: every four hours, same list or not
                 if free_gb is not None and free_gb < cfg["disk_floor_gb"] and dcfg.get("offer_free_space", True) \
                         and cfg["mode"] != "observe" and not snap["quiet"] and not dry_run \
-                        and t_now - menu.get("free_space_offered", 0.0) > 86400 and not background.busy():
+                        and t_now - menu.get("free_space_offered", 0.0) > (4 * 3600 if urgent else 86400) \
+                        and not background.busy():
                     present = MacAppOps().user_idle() if IS_MAC else None
                     # At the Mac, but not in the middle of typing (a dialog takes the keyboard).
                     if present is not None and cfg["refresh"].get("ask_pause_seconds", 10) <= present < 600:
                         menu["free_space_offered"] = t_now
-                        background.submit("free-space", lambda: free_space_auto(cfg, menu))
+                        background.submit("free-space", lambda urgent=urgent: free_space_auto(cfg, menu, urgent=urgent))
                 for app in quit_tracker(quit_state, running_apps(snap["procs"]), guard):
                     tight = free_gb is not None and free_gb < dcfg["clear_on_quit_below_gb"]
                     if not (cfg["mode"] == "act" and cfg["scratch"]["auto_reclaim_in_act_mode"]
@@ -7209,6 +7667,33 @@ def pick_python() -> str:
     return choice
 
 
+def installed_python(plist: Path = None):
+    """The interpreter the installed helper is started as, when it still works. macOS ties the
+    helper's folder permissions to that exact program, so a reinstall must keep it: on a Mac
+    where the developer folder now points at Xcode, Apple's python3 resolves to Xcode's copy,
+    a different program that has been allowed nothing, and the helper silently loses Documents,
+    Downloads, Desktop and the drive. None when there is no install, the program is gone or too
+    old, or it is a launcher stub (which never held the permission in the first place)."""
+    try:
+        m = re.search(r"<key>ProgramArguments</key>\s*<array>\s*<string>([^<]+)</string>",
+                      (plist or PLIST_PATH).read_text())
+    except OSError:
+        return None
+    if not m:
+        return None
+    python = m.group(1).replace("&amp;", "&")
+    if not (python.startswith("/") and os.access(python, os.X_OK)):
+        return None
+    try:
+        r = subprocess.run([python, "-c", "import sys; print(sys.version_info >= (3, 9))"],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode != 0 or r.stdout.strip() != "True":
+            return None
+    except Exception:
+        return None
+    return python if real_program(python) == python else None
+
+
 def plist_text(script: Path, cfg: dict, python: str = None) -> str:
     python = python or pick_python()
     path_env = ":".join([str(HOME / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin",
@@ -7257,7 +7742,7 @@ def install(cfg: dict, script: Path) -> bool:
         CONFIG_PATH.write_text(json.dumps({"mode": cfg["mode"]}, indent=2) + "\n")
         print(f"wrote {CONFIG_PATH} (mode={cfg['mode']}); every other key falls back to defaults")
     PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
-    python = pick_python()
+    python = installed_python() or pick_python()
     PLIST_PATH.write_text(plist_text(script.resolve(), cfg, python))
     print(f"agent will run {python} {script.resolve()} watch")
     sh(["launchctl", "bootout", launchctl_domain(), str(PLIST_PATH)])

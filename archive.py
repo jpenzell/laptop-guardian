@@ -738,6 +738,111 @@ def archive_one(cand: dict, folder: Path, manifest=None, restore_hint: str = "gu
     return res
 
 
+# ----------------------------------------------------------------- a cloud folder as the destination
+# A Mac with no drive plugged in can still move things off its disk: into a cloud folder
+# (Dropbox). The archive is written there like on a drive and checked the same way; the cloud
+# app uploads it; and once the upload is done the local copy is given back ("online-only").
+# Only macOS can do that last step, and it refuses until the upload has really finished (tried
+# on a real Mac, Dec 2026: "The file couldn't be saved" twice while a 3 MB file uploaded, then
+# yes; the file read back from Dropbox byte for byte). So nothing here decides when a file is
+# safe to give back: it asks, and takes no for an answer.
+
+def is_dataless(path) -> bool:
+    """True when the file is a cloud placeholder: its contents are not on this disk."""
+    try:
+        return bool(os.lstat(path).st_flags & SF_DATALESS)
+    except (OSError, AttributeError):
+        return False
+
+
+def is_cloud_path(path, home: Path = None) -> bool:
+    """Inside a folder a cloud app keeps in step (macOS puts them all under ~/Library/CloudStorage,
+    and iCloud Drive under ~/Library/Mobile Documents)."""
+    home = os.path.realpath(home or HOME)
+    real = os.path.realpath(path)
+    return any(real.startswith(os.path.join(home, top) + os.sep)
+               for top in ("Library/CloudStorage", "Library/Mobile Documents"))
+
+
+_OBJC = None
+
+
+def _objc():
+    """Foundation through ctypes (no third-party module): just enough to call NSFileManager."""
+    global _OBJC
+    if _OBJC is None:
+        import ctypes
+        import ctypes.util
+        lib = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Foundation.framework/Foundation")
+        lib.objc_getClass.restype = ctypes.c_void_p
+        lib.objc_getClass.argtypes = [ctypes.c_char_p]
+        lib.sel_registerName.restype = ctypes.c_void_p
+        lib.sel_registerName.argtypes = [ctypes.c_char_p]
+
+        def send(restype, *argtypes):
+            return ctypes.cast(lib.objc_msgSend, ctypes.CFUNCTYPE(restype, ctypes.c_void_p, ctypes.c_void_p, *argtypes))
+        _OBJC = (ctypes, lib, send)
+    return _OBJC
+
+
+def evict(path) -> tuple:
+    """Ask macOS to keep this file in the cloud only. (True, '') when its contents are no longer
+    on this disk; (False, why) otherwise, which is the normal answer while it is still uploading."""
+    if not IS_MAC:
+        return False, "only on a Mac"
+    if is_dataless(path):
+        return True, ""
+    try:
+        ctypes, lib, send = _objc()
+        cls, sel = lib.objc_getClass, lib.sel_registerName
+        pool = send(ctypes.c_void_p)(send(ctypes.c_void_p)(cls(b"NSAutoreleasePool"), sel(b"alloc")), sel(b"init"))
+        try:
+            text = send(ctypes.c_void_p, ctypes.c_char_p)(cls(b"NSString"), sel(b"stringWithUTF8String:"),
+                                                          os.fsencode(str(path)))
+            url = send(ctypes.c_void_p, ctypes.c_void_p)(cls(b"NSURL"), sel(b"fileURLWithPath:"), text)
+            fm = send(ctypes.c_void_p)(cls(b"NSFileManager"), sel(b"defaultManager"))
+            err = ctypes.c_void_p(0)
+            ok = send(ctypes.c_bool, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                fm, sel(b"evictUbiquitousItemAtURL:error:"), url, ctypes.byref(err))
+            why = ""
+            if not ok and err.value:
+                desc = send(ctypes.c_void_p)(err, sel(b"localizedDescription"))
+                raw = send(ctypes.c_char_p)(desc, sel(b"UTF8String")) if desc else None
+                why = (raw or b"").decode("utf-8", "replace")
+        finally:
+            send(None)(pool, sel(b"drain"))
+    except Exception as e:                 # a Mac without the call, a path it cannot express
+        return False, f"macOS could not be asked ({e.__class__.__name__})"
+    if is_dataless(path):
+        return True, ""
+    return False, why or ("it has not finished uploading" if ok else "macOS said no")
+
+
+def cloud_rows(rows: list, home: Path = None) -> list:
+    """The archives that were written into a cloud folder (still archived, not restored)."""
+    return [r for r in on_drive(rows) if is_cloud_path(r["archive"], home)]
+
+
+def settle_cloud(rows: list, give_back=evict, home: Path = None) -> dict:
+    """Give back the local copy of every cloud archive that has finished uploading.
+    {'freed': [(name, mb)], 'waiting': [(name, mb, why)], 'online': n}. Safe to call any time."""
+    out = {"freed": [], "waiting": [], "online": 0}
+    for r in cloud_rows(rows, home):
+        p = r["archive"]
+        if not os.path.lexists(p):
+            continue
+        if is_dataless(p):
+            out["online"] += 1
+            continue
+        ok, why = give_back(p)
+        if ok:
+            out["freed"].append((r["name"], r.get("mb", 0)))
+        else:
+            out["waiting"].append((r["name"], r.get("mb", 0), why))
+    return out
+
+
 # ----------------------------------------------------------------- a second home
 # A folder that has been moved exists in one place: the drive. The copy was checked, but one
 # drive is not a backup. Guardian keeps track of where each archive has copies, says so while
@@ -908,6 +1013,8 @@ def restore(row: dict, manifest=None, keep_free_mb: int = 2048, source: str = No
         parent.mkdir(parents=True, exist_ok=True)
         free = shutil.disk_usage(parent).free // 1048576
         need = row.get("bytes", 0) // 1048576
+        if is_dataless(tar_path):          # a cloud copy comes down first, then is unpacked: twice the room
+            need *= 2
         if free - need < keep_free_mb:
             raise ArchiveError(f"it needs {need / 1024:.1f} GB and this Mac has {free / 1024:.1f} GB free")
         # The drive's copy must still be the one made on the day: a drive can hand back a file that

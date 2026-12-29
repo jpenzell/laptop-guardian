@@ -581,3 +581,57 @@ class ExplainTests(unittest.TestCase):
         self.assertIn("error 5", archive.explain(OSError(5, "Input/output error")))
         self.assertEqual(archive.explain(archive.ArchiveError("it changed")), "it changed")
         self.assertNotIn("/Users", on_mac)       # the window shows a name, not the whole path
+
+
+class CloudTests(unittest.TestCase):
+    """An archive in a cloud folder gives its space back only when macOS agrees it has uploaded."""
+
+    def setUp(self):
+        import shutil
+        self.home = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+        self.cloud = self.home / "Library" / "CloudStorage" / "Dropbox" / "Guardian Archive"
+        self.cloud.mkdir(parents=True)
+
+    def row(self, name, kind="archived", where=None):
+        p = (where or self.cloud) / f"{name}.tar"
+        if kind == "archived":
+            p.write_bytes(b"tar")
+        return {"kind": kind, "name": name, "archive": str(p), "mb": 100, "ts": "2026-12-28T10:00:00"}
+
+    def test_cloud_paths_are_the_ones_macos_keeps_in_step(self):
+        self.assertTrue(archive.is_cloud_path(self.cloud / "a.tar", self.home))
+        self.assertTrue(archive.is_cloud_path(self.home / "Library/Mobile Documents/com~apple~CloudDocs/a", self.home))
+        self.assertFalse(archive.is_cloud_path(self.home / "Dropbox" / "a.tar", self.home))
+        self.assertFalse(archive.is_cloud_path("/Volumes/My Passport/Guardian Archive/a.tar", self.home))
+
+    def test_settle_asks_only_about_cloud_archives_still_on_disk_and_takes_no(self):
+        drive = self.home / "drive"
+        drive.mkdir()
+        rows = [self.row("uploaded"), self.row("uploading"), self.row("back"), self.row("on-a-drive", where=drive),
+                self.row("gone")]
+        rows.append(dict(self.row("back", kind="restored"), archive=rows[2]["archive"]))
+        os.remove(rows[4]["archive"])
+        asked = []
+
+        def give_back(path):
+            asked.append(Path(path).name)
+            return (True, "") if "uploaded" in path else (False, "it has not finished uploading")
+        res = archive.settle_cloud(rows, give_back=give_back, home=self.home)
+        self.assertEqual(sorted(asked), ["uploaded.tar", "uploading.tar"])
+        self.assertEqual(res["freed"], [("uploaded", 100)])
+        self.assertEqual(res["waiting"], [("uploading", 100, "it has not finished uploading")])
+
+    def test_one_already_online_only_is_counted_and_left_alone(self):
+        rows = [self.row("done")]
+        with mock.patch.object(archive, "is_dataless", return_value=True):
+            res = archive.settle_cloud(rows, give_back=lambda p: self.fail("must not ask"), home=self.home)
+            self.assertEqual((res["online"], res["freed"]), (1, []))
+
+    def test_a_plain_file_is_never_reported_as_given_back(self):
+        p = self.home / "plain.bin"
+        p.write_bytes(b"x" * 1000)
+        ok, why = archive.evict(p)
+        self.assertFalse(ok, "not in a cloud folder: macOS refuses, and the file is still all there")
+        self.assertTrue(why)
+        self.assertEqual(p.read_bytes(), b"x" * 1000)
